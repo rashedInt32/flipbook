@@ -1,0 +1,321 @@
+namespace flipbook
+
+/// A film of `n` versions where each one adds, edits and drops lines by a fixed scatter.
+pub fn wild_film(n: u64) -> Film {
+    let f = Film { name: "wild.ts", lives: [], raws: Map.new(), vers: [] }
+    let rows: Vec<u32> = []
+    for v in 0..n {
+        let next: Vec<u32> = []
+        for i in 0..rows.len() {
+            let dice: u32 = noise(v, i) % 20
+            if dice == 0 { continue }
+            if dice == 1 {
+                let old: u32 = rows[i]
+                f.lives.push(Life { text: "  const edited_$v = \"日本 $i\";", root: f.lives[old.to_u64()].root, born: v.to_u32(), prev: old })
+                next.push((f.lives.len() - 1).to_u32())
+            } else { next.push(rows[i]) }
+            if dice == 2 {
+                f.lives.push(Life { text: "  call_$v($i) // é", root: f.roots, born: v.to_u32(), prev: NONE })
+                f.roots += 1
+                next.push((f.lives.len() - 1).to_u32())
+            }
+        }
+        for _ in 0..noise(v, 999) % 9 {
+            f.lives.push(Life { text: "function f$v() {", root: f.roots, born: v.to_u32(), prev: NONE })
+            f.roots += 1
+            next.push((f.lives.len() - 1).to_u32())
+        }
+        // Some versions are empty, as a deleted file is.
+        if v % 17 == 11 { next.clear() }
+        rows = next
+        f.vers.push(Version { hash: "abc$v", author: "Zoë", at: v.to_i64() * 86400, subject: "change $v — ünïcode", path: "f", rows: rows.clone(), adds: 2, dels: 1 })
+    }
+    f
+}
+
+test "a line keeps its place on screen the moment the version changes" {
+    let r = Reel.new(wild_film(40), 0.0, 20)
+    let t: f64 = 5.0
+    for step in 0..200 {
+        t += 0.0166
+        let _ = r.tick(t)
+        let was: Vec<f32> = []
+        let roots: Vec<u32> = []
+        for i in 0..r.lines() {
+            let y: f32 = r.place(i) - r.cam.x
+            if y > 0.0 && y < 20.0 { was.push(y); roots.push(r.root_at(i)) }
+        }
+        r.go(noise(step, 3).to_u64() % r.len())
+        for k in 0..roots.len() {
+            let p: u32 = r.pos[roots[k].to_u64()]
+            if p == NONE { continue }
+            let y: f32 = r.place(p.to_u64()) - r.cam.x
+            assert (y - was[k]).abs() < 0.01
+        }
+    }
+}
+
+test "everything comes to rest and stays there" {
+    let r = Reel.new(wild_film(40), 0.0, 20)
+    r.go(3)
+    r.go(30)
+    let t: f64 = 0.0
+    let frames: u64 = 0
+    while frames < 600 {
+        t += 0.0166
+        frames += 1
+        if !r.tick(t) { break }
+    }
+    assert frames < 200
+    assert r.wake_at() == 0.0
+    assert r.sway == 0.0 && r.ghosts.is_empty()
+    for x in r.off { assert x == 0.0 }
+}
+
+test "play reaches the last version and stops" {
+    let r = Reel.new(wild_film(12), 0.0, 20)
+    r.toggle_play()
+    assert r.cur == 0
+    let t: f64 = 0.0
+    for _ in 0..6000 { t += 0.0166; let _ = r.tick(t) }
+    assert r.cur == 11 && !r.playing
+}
+
+test "the pinned line stays still while the file moves around it" {
+    let r = Reel.new(wild_film(40), 0.0, 20)
+    // A line old enough to be in the version before too.
+    let old: Vec<u32> = r.film.vers[r.cur - 1].rows.clone()
+    let at: u64 = 0
+    for i in 0..r.lines() { if old.contains(r.film.vers[r.cur].rows[i]) { at = i } }
+    r.open_line(at + 1)
+    r.toggle_pin()
+    let root: u64 = r.pin.to_u64()
+    let t: f64 = 5.0
+    for _ in 0..200 { t += 0.0166; let _ = r.tick(t) }
+    let y: f32 = r.pos[root].to_f32() - r.cam.x
+    r.go(r.cur - 1)
+    assert r.pos[root] != NONE
+    assert (r.place(r.pos[root].to_u64()) - r.cam.x - y).abs() < 0.01
+    // And it stays there while gaps close around it.
+    for _ in 0..80 {
+        t += 0.0166
+        let _ = r.tick(t)
+        assert (r.place(r.pos[root].to_u64()) - r.cam.x - y).abs() < 0.6
+    }
+}
+
+test "the pinned line's birth is where it first appears" {
+    let r = Reel.new(sample_film(), 0.0, 20)
+    r.go(1)
+    r.cursor = 2
+    r.toggle_pin()
+    assert r.life_map[0] == 0 && r.life_map[1] == 2 && r.life_map[2] == 0
+    r.go(2)
+    r.birth()
+    assert r.cur == 1
+}
+
+test "titles stay readable in a fast run of versions" {
+    let r = Reel.new(wild_film(12), 0.0, 20)
+    let _ = r.tick(5.0)
+    r.go(3)
+    assert r.title_at == 5.0
+    let _ = r.tick(5.1)
+    r.go(4)
+    assert r.now - r.title_at > 0.5
+}
+
+/// 200 lines. Version 1 edits line 10, drops 3 lines at 100 and adds one at 150.
+priv fn far_film() -> Film {
+    let f = Film { name: "far.ts", lives: [], raws: Map.new(), vers: [] }
+    let rows: Vec<u32> = []
+    for i in 0..200 {
+        f.lives.push(Life { text: "line $i", root: i.to_u32(), born: 0, prev: NONE })
+        rows.push(i.to_u32())
+    }
+    f.roots = 201
+    f.vers.push(Version { hash: "a", author: "a", at: 0, subject: "a", path: "f", rows: rows.clone(), adds: 200, dels: 0 })
+    f.lives.push(Life { text: "line ten", root: 10, born: 1, prev: 10 })
+    f.lives.push(Life { text: "new line", root: 200, born: 1, prev: NONE })
+    let next: Vec<u32> = []
+    for i in 0..200 {
+        if i >= 100 && i < 103 { continue }
+        if i == 150 { next.push(201) }
+        next.push(if i == 10 { 200 } else { rows[i] })
+    }
+    f.vers.push(Version { hash: "b", author: "b", at: 9, subject: "b", path: "f", rows: next, adds: 2, dels: 4 })
+    f
+}
+
+priv fn run(mut r: Reel, seconds: f64) {
+    let end: f64 = r.now + seconds
+    while r.now < end { let t: f64 = r.now + 0.0166; let _ = r.tick(t) }
+}
+
+/// At version 0 with the middle of nowhere on screen, then one step forward.
+priv fn far_reel() -> Reel {
+    let r = Reel.new(far_film(), 0.0, 20)
+    r.go(0)
+    r.look_at(0.0)
+    run(mut r, 3.0)
+    r.go(1)
+    r
+}
+
+test "changes off screen are held, for as long as it takes" {
+    let r = far_reel()
+    assert r.mark_at[10] != HELD
+    assert r.waits.len() == 2
+    run(mut r, 60.0)
+    assert r.mark_at[200] == HELD
+    assert r.graves.len() == 1 && r.graves[0].t0 == HELD
+    assert r.waits[0] == 100 && r.waits[1] == 147
+}
+
+test "a new line off screen plays when it is scrolled into view" {
+    let r = far_reel()
+    run(mut r, 10.0)
+    r.scroll(140.0)
+    let from: f64 = r.now
+    run(mut r, 2.0)
+    assert r.mark_at[200] != HELD && r.mark_at[200] > from + 0.1
+    assert r.waits.len() == 1 && r.waits[0] == 100
+}
+
+test "an edited line off screen plays when it is scrolled into view" {
+    let r = Reel.new(far_film(), 0.0, 20)
+    r.go(0)
+    run(mut r, 2.0)
+    r.look_at(140.0)
+    run(mut r, 3.0)
+    r.go(1)
+    run(mut r, 10.0)
+    assert r.mark[10] is .Edited && r.mark_at[10] == HELD
+    r.next_wait()
+    r.next_wait()
+    r.look_at(0.0)
+    let from: f64 = r.now
+    run(mut r, 2.0)
+    assert r.mark_at[10] != HELD && r.mark_at[10] >= from
+}
+
+test "removed lines off screen burn in a gap that opens and closes again" {
+    let r = far_reel()
+    run(mut r, 10.0)
+    r.scroll(92.0)
+    let widest: f32 = 0.0
+    let burning: u64 = 0
+    for _ in 0..150 {
+        let t: f64 = r.now + 0.0166
+        let _ = r.tick(t)
+        widest = std.f32.max(widest, r.place(105) - r.place(99) - 6.0)
+        if r.graves.len() > 0 && r.grave_place(0, 2) is .Some(_) { burning += 1 }
+    }
+    assert (widest - 3.0).abs() < 0.01
+    assert burning > 15
+    assert r.graves.is_empty() && r.place(105) == 105.0
+}
+
+test "a fast scroll past a change does not use it up" {
+    let r = far_reel()
+    run(mut r, 3.0)
+    for _ in 0..40 { r.scroll(4.4); let t: f64 = r.now + 0.0166; let _ = r.tick(t) }
+    run(mut r, 2.0)
+    assert r.graves[0].t0 == HELD
+}
+
+test "waiting changes need no frames" {
+    let r = far_reel()
+    run(mut r, 5.0)
+    assert r.waits.len() == 2
+    assert !r.busy() && r.wake_at() == 0.0
+}
+
+test "a step by hand stays put when a change is on screen, and playback finds the biggest" {
+    let r = far_reel()
+    assert r.cam.to == 0.0
+    r.go(0)
+    run(mut r, 2.0)
+    r.look_at(0.0)
+    run(mut r, 2.0)
+    r.playing = true
+    r.go(1)
+    assert r.cam.to < 100.0 && r.cam.to > 80.0
+}
+
+test "a long film fits its limit and big changes hold longest" {
+    let r = Reel.new(wild_film(300), 0.0, 20)
+    for v in 0..r.len() { r.film.vers[v].adds = if v % 5 == 0 { 90 } else { 1 }; r.film.vers[v].dels = 0 }
+    let s = Reel.new(r.film, 0.0, 20)
+    let sum: f64 = 0.0
+    for v in 0..s.len() { s.cur = v; sum += s.beat() }
+    assert sum > 119.0 && sum < 121.0
+    s.cur = 0
+    let big: f64 = s.beat()
+    s.cur = 1
+    assert big > s.beat() * 3.0
+}
+
+test "moving on drops what was waiting" {
+    let r = Reel.new(wild_film(40), 0.0, 5)
+    let t: f64 = 5.0
+    let waited: u64 = 0
+    for step in 0..120 {
+        r.go(noise(step, 3).to_u64() % r.len())
+        t += 0.3
+        let _ = r.tick(t)
+        let src: u64 = r.cur
+        r.go(if src == 0 { 1 } else { src - 1 })
+        // One step: a line can only wait if the two versions differ on it.
+        for i in 0..r.lines() {
+            let id: u32 = r.film.vers[r.cur].rows[i]
+            if r.mark_at[r.root_at(i).to_u64()] == HELD { assert !r.film.vers[src].rows.contains(id); waited += 1 }
+        }
+    }
+    assert waited > 0
+}
+
+test "after a jump only the landed commit's own lines wait off screen" {
+    let r = Reel.new(wild_film(40), 0.0, 5)
+    let waited: u64 = 0
+    for step in 0..120 {
+        let src: u64 = r.cur
+        r.go(noise(step, 3).to_u64() % r.len())
+        if r.cur <= src + 1 && src <= r.cur + 1 { continue }
+        for i in 0..r.lines() {
+            let y: f32 = i.to_f32() - r.cam.to
+            if y >= 0.0 && y < 5.0 { continue }
+            let id: u64 = r.film.vers[r.cur].rows[i].to_u64()
+            if r.mark_at[r.film.lives[id].root.to_u64()] == HELD {
+                assert r.film.lives[id].born.to_u64() == r.cur
+                waited += 1
+            }
+        }
+    }
+    assert waited > 0
+}
+
+test "it can open at an old commit with a line pinned" {
+    let r = Reel.new(far_film(), 0.0, 20)
+    assert r.find("a") is .None
+    r.open_at(0)
+    r.open_line(102)
+    r.toggle_pin()
+    assert r.cur == 0 && r.lines() == 200 && r.pin == 101
+    assert r.life_map[0] == 2 && r.life_map[1] == 0
+    assert r.cam.x == r.cam.to && r.cam.x <= 101.0 && r.cam.x + 20.0 > 101.0
+    r.open_line(9999)
+    assert r.cursor == 199
+}
+
+test "the cursor comes back to the pinned line after versions without it" {
+    let r = Reel.new(far_film(), 0.0, 20)
+    r.open_line(148)
+    assert r.film.lives[r.film.vers[1].rows[147].to_u64()].root == 200
+    r.toggle_pin()
+    r.go(0)
+    assert r.pos[200] == NONE
+    r.move_cursor(-60)
+    r.birth()
+    assert r.cur == 1 && r.cursor == 147
+}

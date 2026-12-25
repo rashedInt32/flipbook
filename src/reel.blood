@@ -1,0 +1,632 @@
+/// The film in motion: which version shows, where each line is on its way to, and what glows.
+///
+/// Moving between versions never replays anything. A surviving line keeps the place it was drawn
+/// at and an offset that decays to nothing, so any jump, even mid-flight, carries on smoothly.
+///
+/// A change plays when it is seen, not when it happens. Changes off screen are held (`HELD`), and
+/// `release` starts them once their line is on screen and the view has settled.
+namespace flipbook
+
+pub const GLOW: f64 = 1.1
+pub const GHOST: f64 = 0.5
+pub const RIPPLE: f64 = 1.3
+pub const INTRO: f64 = 0.4
+/// The time stamp of a change nobody has seen yet.
+pub const HELD: f64 = 1.0e12
+/// A grave's life: its gap opens, holds while the lines burn, then closes.
+pub const OPEN: f64 = 0.18
+priv const CLOSE: f64 = 0.54
+priv const FILLED: f64 = 0.86
+/// Removed lines a reopened gap shows; the rest are a count.
+priv const GAP_ROWS: u64 = 12
+/// How long new lines wait for the ones they replace to burn.
+priv const REPLACE: f64 = 0.24
+/// How long a scrolled view must rest before its changes play.
+priv const CALM: f64 = 0.1
+/// Changes at most this many lines apart count as one place.
+priv const NEAR: u64 = 6
+/// The longest a whole film runs at normal pace, and what a version's hold can be.
+priv const FILM: f64 = 120.0
+priv const FLICK: f64 = 0.15
+priv const LINGER: f64 = 1.5
+/// How fast offsets decay, per second.
+priv const SETTLE: f32 = 11.0
+priv const GLIDE: motion.Spring = motion.Spring { duration: 0.42, bounce: 0.0 }
+priv const HEAD: motion.Spring = motion.Spring { duration: 0.34, bounce: 0.18 }
+
+@derive(Copy, Eq)
+pub enum Mark { Still, Born, Restored, Edited }
+
+/// A line that just left, still fading where it stood.
+@derive(Copy)
+pub struct Ghost { pub life: u32, pub y: f32, pub at: f64 }
+
+/// Lines removed together. The gap they leave stays open while they burn.
+pub struct Grave {
+    /// The line now standing where the first of them stood.
+    pub at: u64
+    pub lives: Vec<u32>
+    /// Removed lines not in `lives`.
+    pub more: u64
+    /// New lines that took their place, which the gap doesn't need room for.
+    pub born: u64
+    /// When it began to open, or `HELD`.
+    pub t0: f64
+}
+
+/// A place that changed: its first line and how many lines changed there.
+@derive(Copy)
+priv struct Spot { line: u64, end: u64, size: u64 }
+
+pub struct Reel {
+    pub film: Film
+    pub lang: str
+    pub cur: u64
+    /// Each lineage's line in the version shown, or `NONE`.
+    pub pos: Vec<u32>
+    pub off: Vec<f32>
+    pub mark: Vec<Mark>
+    pub mark_at: Vec<f64>
+    /// The wording an edited line showed before its last change.
+    pub from: Vec<u32>
+    pub ghosts: Vec<Ghost>
+    /// Top to bottom.
+    pub graves: Vec<Grave>
+    /// The line that stays still while gaps open and close.
+    pub still: u64 = 0
+    /// The first line of each place with a change nobody has seen yet, top to bottom.
+    pub waits: Vec<u64>
+    pub calm_at: f64 = 0.0
+    pub scrolled: bool = false
+    /// When the last started change is over.
+    pub lit_until: f64 = -9.0
+    /// Scales the holds above `FLICK` so a long film fits in `FILM`.
+    pub stretch: f64 = 1.0
+    /// The colour tints fade into: the terminal's own background once it has told us.
+    pub ground: u32 = GROUND
+    pub spans: Vec<syntax.Span>
+    /// Where each line's spans start in `spans`, with one more for the end.
+    pub span_at: Vec<u64>
+    pub sway: f32 = 0.0
+    pub cam: motion.Value
+    pub head: motion.Value
+    /// How far the timeline's bars rise around the pointer.
+    pub swell: motion.Value
+    pub hover: Option<f32> = .None
+    pub cursor: u64 = 0
+    pub pin: u32 = NONE
+    /// For the pinned line, by version: 0 absent, 1 present, 2 written or edited here.
+    pub life_map: Vec<u8>
+    pub playing: bool = false
+    pub pace: f64 = 1.0
+    pub next_at: f64 = 0.0
+    pub changed_at: f64 = -9.0
+    pub title_at: f64 = -9.0
+    pub ripple_at: f64 = -9.0
+    pub start: f64 = 0.0
+    pub now: f64 = 0.0
+    /// Rows of code on screen.
+    pub view: u64 = 20
+    pub help: bool = false
+    /// Runs inside an editor that can open what `o` and `c` ask for.
+    pub hosted: bool = false
+    pub note: str = ""
+    pub note_at: f64 = -9.0
+}
+
+pub fn Reel.new(move film: Film, now: f64, view: u64) -> Reel {
+    let roots: u64 = film.roots.to_u64()
+    let last: u64 = film.vers.len() - 1
+    let r = Reel {
+        lang: lang_of(film.name), cur: last,
+        pos: Vec.filled<u32>(roots, NONE), off: Vec.filled<f32>(roots, 0.0),
+        mark: Vec.filled<Mark>(roots, Mark.Still), mark_at: Vec.filled<f64>(roots, -9.0), from: Vec.filled<u32>(roots, NONE),
+        ghosts: [], graves: [], waits: [], spans: [], span_at: [], life_map: [],
+        cam: motion.rest(0.0), head: motion.rest(0.0), swell: motion.rest(0.0),
+        start: now, now, view, film,
+    }
+    r.index()
+    motion.retarget(mut r.head, last.to_f32())
+    r.title_at = now
+    let extra: f64 = 0.0
+    for v in 0..r.len() { extra += r.want(v) - FLICK }
+    let flicks: f64 = FLICK * r.len().to_f64()
+    if flicks + extra > FILM && extra > 0.0 { r.stretch = std.num.max<f64>(FILM - flicks, 0.0) / extra }
+    r
+}
+
+/// Opens at version `v` instead of the last, with nothing in motion but the playhead.
+pub fn Reel.open_at(mut r: Reel, v: u64) {
+    for p in mut r.pos { p = NONE }
+    r.cur = v
+    r.index()
+    motion.retarget(mut r.head, v.to_f32())
+}
+
+/// Puts the cursor on line `line` (from 1) a little above mid-screen.
+pub fn Reel.open_line(mut r: Reel, line: u64) {
+    if line == 0 || r.lines() == 0 { return }
+    r.cursor = std.num.min(line, r.lines()) - 1
+    r.look_at(r.cursor.to_f32() - r.view.to_f32() * 0.4)
+    r.cam = motion.rest(r.cam.to)
+}
+
+/// The version whose hash starts with `hash`.
+pub fn Reel.find(r: Reel, hash: str) -> Option<u64> {
+    if hash.len() < 7 { return .None }
+    for v in 0..r.len() { if r.film.vers[v].hash.starts_with(hash) { return .Some(v) } }
+    .None
+}
+
+/// How long version `v` deserves on its own: a flick for a line or two, longer for a big change.
+priv fn Reel.want(r: Reel, v: u64) -> f64 {
+    let size: u32 = r.film.vers[v].adds + r.film.vers[v].dels
+    let k: f32 = clamp01(std.f32.ln(std.num.max<u32>(size, 2).to_f32() / 2.0) / 3.4)
+    FLICK + (LINGER - FLICK) * k.to_f64()
+}
+
+pub fn lang_of(name: str) -> str {
+    let dot: u64 = std.bytes.rfind_byte(std.bytes.of_str(name), '.') ?? { return "generic" }
+    let ext: str = name[dot + 1..name.len()].clone()
+    if ext == "md" || ext == "txt" { return "plain" }
+    if ext == "vue" || ext == "svelte" || ext == "astro" { return "tsx" }
+    if syntax.lang_from_name(ext) is .Plain { "generic" } else { ext }
+}
+
+pub fn Reel.len(r: Reel) -> u64 { r.film.vers.len() }
+pub fn Reel.lines(r: Reel) -> u64 { r.film.vers[r.cur].rows.len() }
+pub fn Reel.root_at(r: Reel, line: u64) -> u32 {
+    r.film.lives[r.film.vers[r.cur].rows[line].to_u64()].root
+}
+
+/// Records where each lineage is in the version shown, and colours its text.
+priv fn Reel.index(mut r: Reel) {
+    let lx = syntax.start(r.lang)
+    r.spans.clear()
+    r.span_at.clear()
+    let one: Vec<syntax.Span> = []
+    let n: u64 = r.lines()
+    for i in 0..n {
+        let id: u64 = r.film.vers[r.cur].rows[i].to_u64()
+        r.pos[r.film.lives[id].root.to_u64()] = i.to_u32()
+        r.span_at.push(r.spans.len())
+        syntax.lex_line(mut lx, r.film.lives[id].text, mut one)
+        r.spans.append_copy(one)
+    }
+    r.span_at.push(r.spans.len())
+}
+
+priv fn Reel.max_cam(r: Reel) -> f32 {
+    // Room past the end, so a line pinned at the end can hold still where `open_line` puts it.
+    let n: u64 = r.lines() + r.view * 6 / 10
+    if n > r.view { (n - r.view).to_f32() } else { 0.0 }
+}
+
+pub fn Reel.look_at(mut r: Reel, top: f32) {
+    motion.retarget(mut r.cam, std.f32.clamp(std.f32.round(top), 0.0, r.max_cam()))
+}
+
+/// Puts line `line` where the eye is: left alone when already well inside the screen.
+pub fn Reel.reveal(mut r: Reel, line: u64) {
+    let y: f32 = line.to_f32() - r.cam.to
+    let h: f32 = r.view.to_f32()
+    let edge: f32 = std.f32.min(3.0, h / 4.0)
+    if y < edge || y > h - 1.0 - edge { r.look_at(line.to_f32() - h * 0.4) }
+}
+
+/// How open a grave's gap is, 0 to 1.
+priv fn Reel.openness(r: Reel, g: Grave) -> f32 {
+    let t: f64 = r.now - g.t0
+    if t <= 0.0 || t >= FILLED { return 0.0 }
+    if t < OPEN { return std.f32.smoothstep(0.0, 1.0, (t / OPEN).to_f32()) }
+    if t < CLOSE { return 1.0 }
+    1.0 - std.f32.smoothstep(0.0, 1.0, ((t - CLOSE) / (FILLED - CLOSE)).to_f32())
+}
+
+/// The rows a grave's gap takes when open.
+priv fn Grave.room(g: Grave) -> u64 {
+    let rows: u64 = g.lives.len() + if g.more > 0 { 1u64 } else { 0u64 }
+    rows - std.num.min(rows, g.born)
+}
+
+/// How far open gaps push line `i` down.
+priv fn Reel.push_of(r: Reel, i: u64) -> f32 {
+    let d: f32 = 0.0
+    for g in r.graves {
+        if g.at + g.born > i { break }
+        d += r.openness(g) * g.room().to_f32()
+    }
+    d
+}
+
+/// Where line `i` is drawn, in lines from the top of the file.
+pub fn Reel.place(r: Reel, i: u64) -> f32 {
+    let base: f32 = i.to_f32() + r.off[r.root_at(i).to_u64()]
+    if r.graves.is_empty() { base } else { base + r.push_of(i) - r.push_of(r.still) }
+}
+
+/// Where row `j` of grave `k` is drawn, or `None` while its gap has no room for it.
+pub fn Reel.grave_place(r: Reel, k: u64, j: u64) -> Option<f32> {
+    let g: view Grave = r.graves[k]
+    let open: f32 = r.openness(g)
+    if open <= 0.0 && g.room() > 0 || r.now < g.t0 { return .None }
+    if j.to_f32() >= g.born.to_f32() + open * g.room().to_f32() { return .None }
+    let above: f32 = 0.0
+    for i in 0..k { above += r.openness(r.graves[i]) * r.graves[i].room().to_f32() }
+    .Some((g.at + j).to_f32() + above - r.push_of(r.still))
+}
+
+/// The most rows open gaps can move a line.
+pub fn Reel.slack(r: Reel) -> f32 {
+    let d: u64 = 0
+    for g in r.graves { if g.t0 != HELD { d += g.room() } }
+    d.to_f32()
+}
+
+/// Joins changes that are near each other into places.
+priv fn places(mut spots: Vec<Spot>) -> Vec<Spot> {
+    spots.sort_by { a, b => a.line.cmp(b.line) }
+    let out: Vec<Spot> = []
+    for s in spots {
+        let n: u64 = out.len()
+        if n > 0 && s.line <= out[n - 1].end + NEAR {
+            let last: Spot = out[n - 1]
+            out[n - 1] = Spot { line: last.line, end: std.num.max(last.end, s.end), size: last.size + s.size }
+        } else { out.push(s) }
+    }
+    out
+}
+
+/// Finds the places still waiting to be seen.
+priv fn Reel.recount(mut r: Reel) {
+    let spots: Vec<Spot> = []
+    for i in 0..r.lines() {
+        if r.mark_at[r.root_at(i).to_u64()] == HELD { spots.push(Spot { line: i, end: i, size: 1 }) }
+    }
+    for g in r.graves { if g.t0 == HELD { spots.push(Spot { line: g.at, end: g.at, size: 1 }) } }
+    r.waits.clear()
+    for s in places(mut spots) { r.waits.push(s.line) }
+}
+
+/// Starts every held change in the rows the view shows or is gliding to.
+priv fn Reel.release(mut r: Reel) {
+    if r.waits.is_empty() { return }
+    let top: u64 = std.f32.max(r.cam.to, 0.0).to_u64()
+    let end: u64 = top + r.view
+    let now: f64 = r.now
+    let quiet = true
+    for g in r.graves { if g.t0 != HELD { quiet = false } }
+    let started = false
+    for i in std.num.min(top, r.lines())..std.num.min(end, r.lines()) {
+        let root: u64 = r.root_at(i).to_u64()
+        if r.mark_at[root] == HELD { r.mark_at[root] = now; started = true }
+    }
+    for k in 0..r.graves.len() {
+        let at: u64 = r.graves[k].at
+        // Lines removed from the end of the file belong to its last row.
+        let seen: bool = at >= top && at < end
+        if r.graves[k].t0 == HELD && seen {
+            r.graves[k].t0 = now
+            started = true
+            if quiet {
+                quiet = false
+                r.still = if r.pin != NONE && r.pos[r.pin.to_u64()] != NONE { r.pos[r.pin.to_u64()].to_u64() } else { top }
+            }
+        }
+        if r.graves[k].t0 != HELD {
+            for i in at..std.num.min(at + r.graves[k].born, r.lines()) {
+                let root: u64 = r.root_at(i).to_u64()
+                if r.mark_at[root] == now { r.mark_at[root] = std.num.max<f64>(r.graves[k].t0 + OPEN, now) + REPLACE }
+            }
+        }
+    }
+    if started {
+        r.lit_until = now + OPEN + REPLACE + GLOW + 0.3
+        r.recount()
+    }
+}
+
+/// Glides to the next place with a change nobody has seen, wrapping at the end of the file.
+pub fn Reel.next_wait(mut r: Reel) {
+    if r.waits.is_empty() { r.say("no changes waiting in this version"); return }
+    let end: f32 = r.cam.to + r.view.to_f32()
+    let to: u64 = r.waits[0]
+    for w in r.waits { if w.to_f32() >= end { to = w; break } }
+    r.scrolled = false
+    r.look_at(to.to_f32() - r.view.to_f32() * 0.3)
+    r.cursor = to
+    r.clamp_cursor()
+}
+
+/// Shows version `to`, keeping everything on screen in motion from where it is.
+pub fn Reel.go(mut r: Reel, to: u64) {
+    let dst: u64 = std.num.min(to, r.len() - 1)
+    if dst == r.cur { return }
+    let forward: bool = dst > r.cur
+    let src: u64 = r.cur
+    let now: f64 = r.now
+    let h: f32 = r.view.to_f32()
+    // Where every line is drawn right now, before anything moves.
+    let drawn: Vec<f32> = []
+    for i in 0..r.lines() { drawn.push(r.place(i)) }
+    for k in 0..r.graves.len() {
+        for j in 0..r.graves[k].lives.len() {
+            if r.grave_place(k, j) is .Some(y) {
+                r.ghosts.push(Ghost { life: r.graves[k].lives[j], y, at: std.num.min<f64>(r.graves[k].t0 + OPEN, now) })
+            }
+        }
+    }
+    r.graves.clear()
+    let was: Vec<u32> = std.mem.take(mut r.film.vers[src].rows)
+    let held: u32 = if r.cursor < was.len() { r.film.lives[was[r.cursor].to_u64()].root } else { NONE }
+    let here: Vec<u32> = std.mem.take(mut r.pos)
+    r.pos = Vec.filled<u32>(here.len(), NONE)
+    r.cur = dst
+    r.index()
+
+    // The anchor stays still on screen while the file moves around it: the pinned line if it is
+    // here, else the surviving line nearest the middle of the screen.
+    let anchor: u32 = NONE
+    if r.pin != NONE && here[r.pin.to_u64()] != NONE && r.pos[r.pin.to_u64()] != NONE {
+        anchor = r.pin
+    } else {
+        let best: f32 = 1.0e9
+        let lo: u64 = std.f32.max(r.cam.x, 0.0).to_u64()
+        for i in std.num.min(lo, was.len())..std.num.min(lo + r.view, was.len()) {
+            let root: u32 = r.film.lives[was[i].to_u64()].root
+            let d: f32 = (i.to_f32() - r.cam.x - h * 0.45).abs()
+            if r.pos[root.to_u64()] != NONE && d < best { best = d; anchor = root }
+        }
+    }
+    r.still = if anchor == NONE { 0 } else { r.pos[anchor.to_u64()].to_u64() }
+    let lift: f32 = if anchor == NONE { 0.0 } else { r.still.to_f32() - here[anchor.to_u64()].to_f32() }
+    r.cam.x += lift
+    r.cam.to += lift
+    for g in mut r.ghosts { g.y += lift }
+
+    // What nobody saw in the last version is over now.
+    for id in was {
+        let root: u64 = r.film.lives[id.to_u64()].root.to_u64()
+        if r.mark_at[root] == HELD { r.mark[root] = .Still; r.mark_at[root] = -9.0 }
+    }
+
+    let spots: Vec<Spot> = []
+    let next: u64 = 0
+    let i: u64 = 0
+    while i < was.len() {
+        let root: u64 = r.film.lives[was[i].to_u64()].root.to_u64()
+        if r.pos[root] != NONE {
+            next = r.pos[root].to_u64() + 1
+            if r.film.vers[dst].rows[next - 1] != was[i] {
+                r.mark[root] = .Edited
+                r.from[root] = was[i]
+                r.mark_at[root] = HELD
+                spots.push(Spot { line: next - 1, end: next - 1, size: 1 })
+            }
+            i += 1
+            continue
+        }
+        // A run of removed lines. The part on screen burns where it stands; a run nobody can see
+        // is held, and its gap will open again when it is.
+        let first: u64 = i
+        let seen: Vec<u32> = []
+        while i < was.len() && r.pos[r.film.lives[was[i].to_u64()].root.to_u64()] == NONE {
+            let sy: f32 = drawn[i] + lift - r.cam.x
+            if sy > -0.5 && sy < h - 0.5 { seen.push(was[i]) }
+            let gone: u64 = r.film.lives[was[i].to_u64()].root.to_u64()
+            r.mark[gone] = .Still
+            r.off[gone] = 0.0
+            i += 1
+        }
+        let n: u64 = i - first
+        let born: u64 = 0
+        while next + born < r.lines() && here[r.root_at(next + born).to_u64()] == NONE { born += 1 }
+        spots.push(Spot { line: next, end: next, size: n })
+        if seen.is_empty() {
+            let lives: Vec<u32> = []
+            for k in first..std.num.min(i, first + GAP_ROWS) { lives.push(was[k]) }
+            r.graves.push(Grave { at: next, more: n - lives.len(), lives, born, t0: HELD })
+        } else {
+            r.graves.push(Grave { at: next, lives: seen, more: 0, born, t0: now - OPEN })
+            r.lit_until = now + FILLED
+        }
+    }
+    for k in 0..r.lines() {
+        let root: u64 = r.root_at(k).to_u64()
+        if here[root] == NONE {
+            r.mark[root] = if forward { .Born } else { .Restored }
+            r.mark_at[root] = HELD
+            r.off[root] = 0.0
+            spots.push(Spot { line: k, end: k, size: 1 })
+        }
+    }
+    // Survivors keep the place they were drawn at, whatever gaps are open now.
+    let base: f32 = r.push_of(r.still)
+    for k in 0..was.len() {
+        let root: u64 = r.film.lives[was[k].to_u64()].root.to_u64()
+        if r.pos[root] == NONE { continue }
+        let line: u64 = r.pos[root].to_u64()
+        // Past a screen's height a line is out of sight either way.
+        let d: f32 = drawn[k] + lift - (line.to_f32() + r.push_of(line) - base)
+        r.off[root] = std.f32.clamp(d, -h - 4.0, h + 4.0)
+        r.sway = std.f32.max(r.sway, r.off[root].abs())
+    }
+    r.film.vers[src].rows = was
+
+    if r.pin != NONE && r.pos[r.pin.to_u64()] != NONE {
+        // The pin is what the user is watching, so a step never leaves it out of view.
+        let y: f32 = r.pos[r.pin.to_u64()].to_f32() - r.cam.to
+        if y < 0.0 || y >= h { r.reveal(r.pos[r.pin.to_u64()].to_u64()) }
+        let first: bool = dst == 0 || r.life_map[dst - 1] == 0
+        if here[r.pin.to_u64()] == NONE && first { r.ripple_at = now }
+    } else { r.follow(places(mut spots)) }
+    r.look_at(r.cam.to)
+    if held != NONE && r.pos[held.to_u64()] != NONE { r.cursor = r.pos[held.to_u64()].to_u64() }
+    // The cursor comes home to the pinned line, so y and o always mean that line.
+    if r.pin != NONE && r.pos[r.pin.to_u64()] != NONE { r.cursor = r.pos[r.pin.to_u64()].to_u64() }
+    r.clamp_cursor()
+    motion.retarget(mut r.head, dst.to_f32())
+    // In a fast run of versions the title would never finish resolving, so it just shows.
+    r.title_at = if now - r.changed_at > 0.5 { now } else { -9.0 }
+    r.changed_at = now
+    r.scrolled = false
+    if dst > src + 1 || src > dst + 1 { r.settle_far() }
+    r.recount()
+    // Playback has no time to arrive first, and nothing to wait for when the view stays put.
+    if r.playing || (r.cam.x - r.cam.to).abs() < 0.75 { r.release() }
+}
+
+/// After a jump nearly every line counts as changed. Out of view, only what the version landed on
+/// wrote itself is worth waiting for.
+priv fn Reel.settle_far(mut r: Reel) {
+    let top: u64 = std.f32.max(r.cam.to, 0.0).to_u64()
+    let end: u64 = top + r.view
+    for i in 0..r.lines() {
+        if i >= top && i < end { continue }
+        let life: u64 = r.film.vers[r.cur].rows[i].to_u64()
+        let root: u64 = r.film.lives[life].root.to_u64()
+        if r.mark_at[root] == HELD && r.film.lives[life].born.to_u64() != r.cur { r.mark[root] = .Still; r.mark_at[root] = -9.0 }
+    }
+    r.graves.retain { g => g.t0 != HELD || g.at >= top && g.at < end }
+}
+
+/// Points the camera at the biggest change. A step by hand leaves the view alone while any change
+/// is already in it.
+priv fn Reel.follow(mut r: Reel, spots: Vec<Spot>) {
+    let h: f32 = r.view.to_f32()
+    let big: Option<Spot> = .None
+    for s in spots {
+        let shown: bool = s.end.to_f32() >= r.cam.to && s.line.to_f32() < r.cam.to + h
+        if shown && !r.playing { return }
+        if big is .Some(b) { if s.size > b.size { big = .Some(s) } } else { big = .Some(s) }
+    }
+    if big is .Some(s) {
+        let tall: f32 = (s.end - s.line).to_f32()
+        let edge: f32 = std.f32.min(3.0, h / 4.0)
+        let y: f32 = s.line.to_f32() - r.cam.to
+        if y >= edge && y + std.f32.min(tall, h * 0.5) <= h - 1.0 - edge { return }
+        r.look_at(if tall < h - 8.0 { s.line.to_f32() - (h - tall) * 0.4 } else { s.line.to_f32() - 3.0 })
+    }
+}
+
+/// Keeps the cursor on a line that exists and is on screen.
+pub fn Reel.clamp_cursor(mut r: Reel) {
+    let n: u64 = r.lines()
+    if n == 0 { r.cursor = 0; return }
+    let top: u64 = std.f32.max(r.cam.to, 0.0).to_u64()
+    r.cursor = std.num.min(std.num.clamp(r.cursor, top, top + r.view - 1), n - 1)
+}
+
+pub fn Reel.move_cursor(mut r: Reel, by: i64) {
+    let n: i64 = r.lines().to_i64()
+    if n == 0 { return }
+    r.cursor = std.num.clamp<i64>(r.cursor.to_i64() + by, 0, n - 1).to_u64()
+    let c: f32 = r.cursor.to_f32()
+    let h: f32 = r.view.to_f32()
+    let edge: f32 = std.f32.min(3.0, h / 4.0)
+    r.scrolled = true
+    if c < r.cam.to + edge { r.look_at(c - edge) }
+    else if c > r.cam.to + h - 1.0 - edge { r.look_at(c - h + 1.0 + edge) }
+}
+
+pub fn Reel.scroll(mut r: Reel, by: f32) {
+    r.look_at(r.cam.to + by)
+    r.scrolled = true
+    r.clamp_cursor()
+}
+
+/// Pins the cursor's line, or lets it go when it is the one pinned.
+pub fn Reel.toggle_pin(mut r: Reel) {
+    if r.cursor >= r.lines() { return }
+    let root: u32 = r.root_at(r.cursor)
+    if r.pin == root { r.unpin(); return }
+    r.pin = root
+    r.ripple_at = r.now
+    r.life_map = Vec.filled<u8>(r.len(), 0)
+    for v in 0..r.len() {
+        for id in r.film.vers[v].rows {
+            let life: view Life = r.film.lives[id.to_u64()]
+            if life.root == root {
+                r.life_map[v] = if v == 0 || r.life_map[v - 1] == 0 || life.born.to_u64() == v { 2 } else { 1 }
+                break
+            }
+        }
+    }
+}
+
+pub fn Reel.unpin(mut r: Reel) {
+    r.pin = NONE
+    r.life_map.clear()
+}
+
+/// The nearest version before (`dir` < 0) or after this one where the pinned line changed.
+pub fn Reel.pin_step(mut r: Reel, dir: i64) {
+    if r.pin == NONE { r.say("pin a line first: enter"); return }
+    let v: i64 = r.cur.to_i64() + dir
+    while v >= 0 && v < r.len().to_i64() {
+        if r.life_map[v.to_u64()] == 2 { r.go(v.to_u64()); return }
+        v += dir
+    }
+    r.say(if dir < 0 { "this is where the line was born" } else { "no later edits to this line" })
+}
+
+pub fn Reel.birth(mut r: Reel) {
+    if r.pin == NONE { r.toggle_pin() }
+    for v in 0..r.life_map.len() {
+        if r.life_map[v] != 0 { r.go(v); return }
+    }
+}
+
+pub fn Reel.say(mut r: Reel, what: str) { r.note = what.clone(); r.note_at = r.now }
+
+/// How long the version shown holds during playback.
+pub fn Reel.beat(r: Reel) -> f64 {
+    let flick: f64 = std.num.min<f64>(FLICK, FILM / r.len().to_f64())
+    (flick + (r.want(r.cur) - FLICK) * r.stretch) / r.pace
+}
+
+pub fn Reel.toggle_play(mut r: Reel) {
+    r.playing = !r.playing
+    if r.playing {
+        if r.cur + 1 == r.len() { r.go(0) }
+        r.next_at = r.now + std.num.max<f64>(r.beat(), 0.5)
+    }
+}
+
+/// Moves everything on to time `now`. Returns whether another frame is due straight away.
+pub fn Reel.tick(mut r: Reel, now: f64) -> bool {
+    let dt: f32 = std.num.clamp<f64>(now - r.now, 0.0, 0.05).to_f32()
+    r.now = now
+    if r.playing && now >= r.next_at {
+        r.go(r.cur + 1)
+        r.next_at = now + r.beat()
+        if r.cur + 1 == r.len() { r.playing = false }
+    }
+    if r.sway > 0.0 {
+        let k: f32 = std.f32.exp(-dt * SETTLE)
+        r.sway *= k
+        // Under half a row nothing moves on screen.
+        if r.sway < 0.5 { k = 0.0; r.sway = 0.0 }
+        for i in 0..r.lines() { let root: u64 = r.root_at(i).to_u64(); r.off[root] *= k }
+    }
+    let _ = motion.advance(mut r.cam, GLIDE, dt, 0.4)
+    let _ = motion.advance(mut r.head, HEAD, dt, 0.02)
+    motion.retarget(mut r.swell, if r.hover is .Some(_) { 1.0 } else { 0.0 })
+    let _ = motion.advance(mut r.swell, GLIDE, dt, 0.02)
+    r.ghosts.retain { g => now - g.at < GHOST }
+    r.graves.retain { g => g.t0 == HELD || now - g.t0 < FILLED }
+    if (r.cam.x - r.cam.to).abs() >= 0.75 { if r.scrolled { r.calm_at = now + CALM } }
+    else if now >= r.calm_at { r.release() }
+    r.busy()
+}
+
+pub fn Reel.busy(r: Reel) -> bool {
+    let t: f64 = r.now
+    r.sway > 0.0 || r.ghosts.len() > 0 || motion.moving(r.cam) || motion.moving(r.head) || motion.moving(r.swell)
+        || t < r.lit_until || (r.waits.len() > 0 && t < r.calm_at) || t - r.title_at < 0.5 || t - r.ripple_at < RIPPLE || t - r.start < 0.9
+}
+
+/// When the next frame is needed if nothing else happens: 0 for never.
+pub fn Reel.wake_at(r: Reel) -> f64 {
+    if r.playing { r.next_at } else if r.now - r.note_at < 2.5 { r.note_at + 2.5 } else { 0.0 }
+}
