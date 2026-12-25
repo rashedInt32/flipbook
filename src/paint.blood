@@ -1,0 +1,86 @@
+/// Colour maths and the palette. Colours are 0xRRGGBB until they reach a cell.
+namespace flipbook
+
+/// The colour tints fade into until the terminal says what its background is.
+pub const GROUND: u32 = 0x011627
+// Tidepool (hybrid), the author's editor theme. Code stays calm so a change can shine.
+pub const INK: u32 = 0xa4c0d2
+pub const BRIGHT: u32 = 0xd6e5ef
+pub const FAINT: u32 = 0x48708c
+pub const FOAM: u32 = 0x6cc0e5
+/// What each change glows: new, edited, removed, and brought back by stepping backward.
+pub const OLIVE: u32 = 0x9cce8b
+pub const GOLD: u32 = 0xe9b873
+pub const LOVE: u32 = 0xe67680
+pub const IRIS: u32 = 0xb794f6
+
+pub fn clamp01(x: f32) -> f32 { if x > 0.0 { if x < 1.0 { x } else { 1.0 } } else { 0.0 } }
+
+priv fn mix_channel(a: u32, b: u32, shift: u32, t: f32) -> u32 {
+    let x: f32 = ((a >> shift) & 255).to_f32()
+    let y: f32 = ((b >> shift) & 255).to_f32()
+    (x + (y - x) * t + 0.5).to_u32() << shift
+}
+
+/// `a` at 0, `b` at 1.
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let k: f32 = clamp01(t)
+    if k == 0.0 { return a }
+    mix_channel(a, b, 16, k) | mix_channel(a, b, 8, k) | mix_channel(a, b, 0, k)
+}
+
+/// A line's heat: near-white when just written, gold for a few versions, then a quiet blue-grey.
+pub fn ember(heat: f32, ground: u32) -> u32 {
+    let quiet: u32 = mix(ground, FAINT, 0.38)
+    let k: f32 = clamp01(heat)
+    if k > 0.8 { mix(GOLD, 0xfff3d6, (k - 0.8) * 5.0) } else { mix(quiet, GOLD, k / 0.8) }
+}
+
+/// The timeline's colour from first version to last.
+pub fn tide(t: f32) -> u32 {
+    let x: f32 = clamp01(t) * 2.0
+    if x < 1.0 { mix(0x5fa8d9, 0x7f9bea, x) } else { mix(0x7f9bea, 0xb197ee, x - 1.0) }
+}
+
+pub fn tone_ink(t: syntax.Tone) -> u32 {
+    match t {
+        .Keyword => 0x3e80a8,
+        .StringLit => 0x9cce8b,
+        .Comment => 0x86a8a8,
+        .Number | .Constant => 0x66a394,
+        .Type => 0xd6b477,
+        .Function => 0xd2bdff,
+        .Property => 0xc1a2fa,
+        .Parameter => 0x96bdff,
+        .Operator => 0x56738a,
+        .Punctuation => 0x6f94a6,
+        .Addition => OLIVE,
+        .Deletion => LOVE,
+        _ => INK,
+    }
+}
+
+/// A repeatable scatter: the same cell gets the same number on every frame.
+@overflow(wrap)
+pub fn noise(a: u64, b: u64) -> u32 {
+    let h: u64 = a * 0x9e3779b97f4a7c15 ^ (b + 0x632be59bd9b4e019) * 0xbf58476d1ce4e5b9
+    h = (h ^ (h >> 29)) * 0x94d049bb133111eb
+    (h >> 40).to_u32()
+}
+
+/// `noise` as a number from 0 up to 1.
+pub fn noise01(a: u64, b: u64) -> f32 { noise(a, b).to_f32() / 16_777_216.0 }
+
+pub fn style(fg: u32, bg: Option<u32>) -> terminal.Style {
+    terminal.Style {
+        fg: terminal.hex_color(fg),
+        bg: match bg { .Some(c) => terminal.hex_color(c), .None => terminal.Color.Default },
+        attr: terminal.ATTR_NONE,
+    }
+}
+
+pub fn style_attr(fg: u32, bg: Option<u32>, attr: terminal.Attr) -> terminal.Style {
+    let s = style(fg, bg)
+    s.attr = attr
+    s
+}
