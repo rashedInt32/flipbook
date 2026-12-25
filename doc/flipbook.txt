@@ -1,0 +1,50 @@
+*flipbook.txt*  Watch one file change through its git history
+
+==============================================================================
+CONTENTS                                                            *flipbook*
+
+    1. Setup .................................................. |flipbook-setup|
+    2. Use ...................................................... |flipbook-use|
+    3. Keys .................................................... |flipbook-keys|
+
+==============================================================================
+SETUP                                                         *flipbook-setup*
+
+setup() is optional.                                        *flipbook.setup()*
+>lua
+    require("flipbook").setup({
+      bin = nil, -- the program: a path, or a name on $PATH
+    })
+<
+Without `bin`, the program built in the plugin's folder runs, or else
+`flipbook` from $PATH.
+
+==============================================================================
+USE                                                             *flipbook-use*
+
+:Flipbook                                                          *:Flipbook*
+    Opens the current file's history over the editor, with the line under the
+    cursor pinned. Unsaved and uncommitted edits are traced back to the
+    committed line first. A line that was never committed opens without a pin.
+
+require("flipbook").open()                                   *flipbook.open()*
+    The same, for a mapping.
+
+==============================================================================
+KEYS                                                           *flipbook-keys*
+
+    n  N         the pinned line's next, previous edit
+    b            the commit where the line was born
+    y  Y         copy the line as it was, the commit hash
+    o            open the file at this version in a read-only split
+    c            open the whole commit in a read-only split
+    h  l         one version back, forward
+    space        play or pause
+    tab          the next change off screen
+    ?            all keys
+    q            back to the editor
+
+In the splits, `q` closes. Opening flipbook from an old version starts at
+that version.
+
+vim:tw=78:ts=8:ft=help:norl:
