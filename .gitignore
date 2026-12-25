@@ -1,0 +1,5 @@
+.blood/
+bin/
+deps/
+doc/tags
+*.mp4
