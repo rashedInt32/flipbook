@@ -1,0 +1,13 @@
+namespace flipbook
+
+priv fn args(s: str) -> Vec<str> { s.split(" ") }
+
+test "options are read, and bad ones are named" {
+    let o = read_args(args("--pin --at abcdef123 --ground 04101d --host nvim -- --odd.ts 12")) ?? Opts {}
+    assert o.pin && o.hosted && o.at == "abcdef123" && o.path == "--odd.ts" && o.line == 12
+    assert o.ground == .Some(0x04101d)
+    for bad in ["--nope f", "--at", "--ground zz f", "f x", "--pin"] {
+        let why = try { let _ = read_args(args(bad))?; "" } catch { BadUsage { why } => why }
+        assert !why.is_empty()
+    }
+}

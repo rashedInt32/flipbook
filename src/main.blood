@@ -1,0 +1,288 @@
+/// The command line and the terminal loop.
+namespace flipbook
+
+priv const FRAME_NS: u64 = 16_666_667
+/// Playback inside an editor, which redraws its whole screen for every frame, runs at half rate.
+priv const HOSTED_NS: u64 = 33_333_333
+priv const USAGE: str = "flipbook: watch one file change through its git history
+
+  flipbook FILE [LINE]   open FILE, with the cursor on LINE
+    --pin                start with that line pinned
+    --at HASH            start at that commit
+    --ground RRGGBB      the background colour, when the terminal can't say
+    --host nvim          let o and c hand a version to the editor
+  flipbook --bench FILE  time loading and drawing, without a terminal
+  flipbook --help        show this
+
+Press ? inside for the keys.
+"
+
+priv fn secs(ns: u64, zero: u64) -> f64 { (ns - zero).to_f64() / 1.0e9 }
+
+/// What to do outside the reel after an event.
+@derive(Copy)
+enum Ask { Nothing, CopyLine, CopyHash, Open, Commit }
+
+/// Acts on one event. Returns false to quit.
+priv fn on_event(mut r: Reel, mut dragging: bool, mut ask: Ask, cols: u64, rows: u64, ev: terminal.Event) -> bool {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return true }
+            let ctrl: bool = (mods & terminal.MOD_CTRL) != 0
+            let shift: bool = (mods & terminal.MOD_SHIFT) != 0
+            if ctrl {
+                if code == 'c' { return false }
+                let half: i64 = std.num.max<u64>(r.view / 2, 1).to_i64()
+                if code == 'd' { r.scroll(half.to_f32()); r.move_cursor(half) }
+                if code == 'u' { r.scroll(-half.to_f32()); r.move_cursor(-half) }
+                return true
+            }
+            if r.help { r.help = false; return code != 'q' }
+            let far: u64 = if shift { 10 } else { 1 }
+            if code == 'q' { return false }
+            else if code == terminal.KEY_ESCAPE { if r.pin != NONE { r.unpin() } else { return false } }
+            else if code == terminal.KEY_LEFT || code == 'h' { r.playing = false; r.go(r.cur - std.num.min(far, r.cur)) }
+            else if code == terminal.KEY_RIGHT || code == 'l' { r.playing = false; r.go(r.cur + far) }
+            else if code == 'H' { r.playing = false; r.go(r.cur - std.num.min<u64>(10, r.cur)) }
+            else if code == 'L' { r.playing = false; r.go(r.cur + 10) }
+            else if code == '0' || code == terminal.KEY_HOME { r.playing = false; r.go(0) }
+            else if code == '$' || code == terminal.KEY_END { r.playing = false; r.go(r.len() - 1) }
+            else if code == ' ' { r.toggle_play() }
+            else if code == '+' || code == '=' { r.pace = std.num.min<f64>(r.pace * 2.0, 16.0); r.next_at = r.now }
+            else if code == '-' { r.pace = std.num.max<f64>(r.pace / 2.0, 0.25) }
+            else if code == 'j' || code == terminal.KEY_DOWN { r.move_cursor(1) }
+            else if code == 'k' || code == terminal.KEY_UP { r.move_cursor(-1) }
+            else if code == 'g' { r.move_cursor(-1_000_000_000) }
+            else if code == 'G' { r.move_cursor(1_000_000_000) }
+            else if code == terminal.KEY_TAB { r.playing = false; r.next_wait() }
+            else if code == terminal.KEY_ENTER || code == 'p' { r.toggle_pin() }
+            else if code == 'n' { r.playing = false; r.pin_step(1) }
+            else if code == 'N' { r.playing = false; r.pin_step(-1) }
+            else if code == 'b' { r.playing = false; r.birth() }
+            else if code == 'y' && r.lines() > 0 {
+                ask = .CopyLine
+                r.say("copied line ${r.cursor + 1} as it was on ${day(r.film.vers[r.cur].at)}")
+            }
+            else if code == 'Y' { ask = .CopyHash; r.say("copied the commit hash") }
+            else if code == 'o' || code == 'c' {
+                if !r.hosted { r.say("o and c work when flipbook runs inside Neovim") }
+                else if code == 'c' { ask = .Commit; return false }
+                else if r.film.vers[r.cur].path.is_empty() || r.lines() == 0 { r.say("there is no file to open in this version") }
+                else { ask = .Open; return false }
+            }
+            else if code == '?' { r.help = true }
+        },
+        .Mouse { kind, button, col, row, .. } => {
+            let x: u64 = col.to_u64()
+            let y: u64 = row.to_u64()
+            let (x0, w) = rail(cols)
+            let on_rail: bool = y + BOTTOM >= rows && y + 1 < rows
+            if kind == terminal.MOUSE_RELEASE { dragging = false }
+            if kind == terminal.MOUSE_PRESS && button == 0 {
+                if on_rail { dragging = true; r.playing = false; r.go(version_at(r, cols, x)) }
+                else if y >= TOP && y < TOP + r.view {
+                    let line: f32 = std.f32.round(r.cam.x) + (y - TOP).to_f32()
+                    if line < r.lines().to_f32() { r.cursor = line.to_u64(); r.toggle_pin() }
+                }
+            }
+            if kind == terminal.MOUSE_DRAG && dragging { r.go(version_at(r, cols, x)) }
+            if kind == terminal.MOUSE_SCROLL_UP { r.scroll(-3.0) }
+            if kind == terminal.MOUSE_SCROLL_DOWN { r.scroll(3.0) }
+            r.hover = if (on_rail || dragging) && kind != terminal.MOUSE_LEAVE {
+                .Some(std.num.min(x - std.num.min(x, x0), w - 1).to_f32())
+            } else { .None }
+        },
+        // Tints are made for a dark background, so a light one keeps the default.
+        .Background { light, rgb: .Some(rgb) } => { if !light { r.ground = rgb } },
+        .Focus { gained } => { if !gained { r.hover = .None; dragging = false } },
+        _ => (),
+    }
+    true
+}
+
+struct Opts {
+    path: str = ""
+    line: u64 = 0
+    pin: bool = false
+    at: str = ""
+    ground: Option<u32> = .None
+    hosted: bool = false
+    timing: bool = false
+}
+
+struct BadUsage { why: str }
+
+priv fn read_hex(s: str) -> Option<u32> {
+    if s.len() != 6 { return .None }
+    let v: u32 = 0
+    for b in std.bytes.of_str(s) {
+        let d: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { return .None }
+        v = v * 16 + d.to_u32()
+    }
+    .Some(v)
+}
+
+/// Everything after `--` is a name, whatever it looks like.
+pub fn read_args(a: Vec<str>) -> Opts fails { BadUsage } {
+    let o = Opts {}
+    let names: Vec<str> = []
+    let i: u64 = 0
+    let plain = false
+    while i < a.len() {
+        let w: str = a[i].clone()
+        i += 1
+        if plain || !w.starts_with("--") { names.push(w); continue }
+        if w == "--" { plain = true; continue }
+        if w == "--pin" { o.pin = true; continue }
+        if w == "--bench" { o.timing = true; continue }
+        if w != "--at" && w != "--ground" && w != "--host" { fail BadUsage { why: "unknown option ${clean(std.bytes.of_str(w), 1)}" } }
+        if i >= a.len() { fail BadUsage { why: "$w needs a value" } }
+        let v: str = a[i].clone()
+        i += 1
+        if w == "--at" { o.at = v }
+        else if w == "--host" { o.hosted = v == "nvim" }
+        else {
+            o.ground = read_hex(v)
+            if o.ground is .None { fail BadUsage { why: "--ground needs six hex digits" } }
+        }
+    }
+    if names.is_empty() { fail BadUsage { why: "name a file" } }
+    if names.len() > 2 { fail BadUsage { why: "name one file" } }
+    o.path = names[0].clone()
+    if names.len() == 2 {
+        o.line = std.num.parse_u64(names[1]) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail BadUsage { why: "LINE must be a number" },
+        }
+    }
+    o
+}
+
+/// Runs until the user quits. Draws at most 60 frames a second, and none while nothing moves.
+priv fn show(move film: Film, opts: Opts) -> i32
+    needs { std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let h = terminal.Host.open()
+    if !h.is_tty() { let _ = h.close(); return -1 }
+    let size = h.size()
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    let zero: u64 = std.perf.now_ns()
+    let r = Reel.new(move film, 0.0, code_rows(u.rows.to_u64()))
+    r.hosted = opts.hosted
+    if opts.ground is .Some(c) { r.ground = c }
+    if r.find(opts.at) is .Some(v) { r.open_at(v) }
+    r.open_line(opts.line)
+    if opts.pin && opts.line > 0 { r.toggle_pin() }
+    let dragging = false
+    let ask: Ask = .Nothing
+    let rev: u64 = 0
+    let last: u64 = 0
+    let dirty = true
+    let live = true
+    let buf: [u8; 4096] = [0; 4096]
+    while live {
+        let now: u64 = std.perf.now_ns()
+        let frame: u64 = if r.hosted && r.playing { HOSTED_NS } else { FRAME_NS }
+        if dirty && now >= last + frame {
+            // After an idle wait the clock would jump; motion starts from now.
+            if last > 0 && now - last > 100_000_000 { r.now = secs(now, zero) }
+            let more: bool = r.tick(secs(now, zero))
+            draw(mut u.grid, r)
+            rev += 1
+            let n: u64 = u.present(rev)
+            if !h.show(mut u, n) { break }
+            last = now
+            dirty = more
+        } else if !h.show(mut u, 0) { break }
+        let due: u64 = if dirty { last + frame } else {
+            let w: f64 = r.wake_at()
+            if w > 0.0 { zero + (w * 1.0e9).to_u64() } else { 0 }
+        }
+        let got: i64 = h.read(u.wait_deadline(due), mut buf)
+        if got < 0 { break }
+        if !dirty && due > 0 && std.perf.now_ns() >= due { dirty = true }
+        u.keys_from_host(h)
+        loop {
+            let ev = u.read_event(buf[0..got.to_u64()])
+            if ev is .None { break }
+            if !dirty { r.now = secs(std.perf.now_ns(), zero) }
+            if ev is .Resize { .. } { r.view = code_rows(u.rows.to_u64()); r.look_at(r.cam.to); r.clamp_cursor() }
+            // The host knows the real background; its own terminal may not.
+            if opts.ground is .Some(_) && ev is .Background { .. } { continue }
+            if !on_event(mut r, mut dragging, mut ask, u.cols.to_u64(), u.rows.to_u64(), ev) { live = false; break }
+            dirty = true
+        }
+        let copy: str = match ask {
+            .CopyLine => "${r.film.text_of(r.film.vers[r.cur].rows[r.cursor])}\n",
+            .CopyHash => r.film.vers[r.cur].hash.clone(),
+            _ => "",
+        }
+        if !copy.is_empty() {
+            ask = .Nothing
+            if !h.write(std.bytes.of_str(terminal.clip_seq_for(copy, u.caps.mux))) { break }
+        }
+    }
+    if ask is .Open | .Commit {
+        // A private sequence the editor's terminal hands to the plugin. File text can't forge it,
+        // since `clean` lets no escape character through.
+        let q: view Version = r.film.vers[r.cur]
+        let verb: str = if ask is .Open { "open" } else { "commit" }
+        let _ = h.write(std.bytes.of_str("\u{1b}]7717;$verb;${q.hash};${r.cursor + 1};${q.path}\u{1b}\\"))
+    }
+    h.close()
+}
+
+/// Steps through every version at 60 frames a second of film time and times each frame.
+priv fn bench(move film: Film, load_ns: u64) -> str {
+    let r = Reel.new(move film, 0.0, code_rows(50))
+    let u = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 160, 50)
+    r.go(0)
+    let t: f64 = 2.0
+    let steps: Vec<u64> = []
+    let frames: Vec<u64> = []
+    let bytes: u64 = 0
+    let rev: u64 = 0
+    let count: u64 = std.num.min<u64>(r.len(), 400)
+    for v in 1..count {
+        for f in 0..4 {
+            let a: u64 = std.perf.now_ns()
+            if f == 0 { r.go(v * (r.len() - 1) / (count - 1)) }
+            t += 0.0166
+            let _ = r.tick(t)
+            draw(mut u.grid, r)
+            rev += 1
+            bytes += u.present(rev)
+            let took: u64 = std.perf.now_ns() - a
+            if f == 0 { steps.push(took) } else { frames.push(took) }
+        }
+    }
+    steps.sort()
+    frames.sort()
+    if steps.is_empty() { return "load ${load_ns / 1_000_000} ms, one version\n" }
+    let pick = "load ${load_ns / 1_000_000} ms, ${r.len()} versions, ${r.film.roots} lines\n"
+    pick.push("step frame  median ${steps[steps.len() / 2] / 1000} us, worst ${steps[steps.len() - 1] / 1000} us\n")
+    pick.push("other frame median ${frames[frames.len() / 2] / 1000} us, worst ${frames[frames.len() - 1] / 1000} us\n")
+    pick.push("output ${bytes / rev} bytes a frame\n")
+    pick
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("flipbook: $s") }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+        let a = std.os.args()
+        if a.is_empty() || a[0] == "--help" || a[0] == "-h" {
+            (std.sys.Stdio.write_out(USAGE)) catch { std.sys.IoError { .. } => return 1 }
+            return if a.is_empty() { 2 } else { 0 }
+        }
+        let opts = read_args(a) catch { BadUsage { why } => { say(why); return 2 } }
+        let t0: u64 = std.perf.now_ns()
+        let film = load(opts.path) catch { LoadError { why } => { say(why); return 1 } }
+        if opts.timing {
+            (std.sys.Stdio.write_out(bench(move film, std.perf.now_ns() - t0))) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let code: i32 = show(move film, opts)
+        if code < 0 { say("needs a terminal"); return 1 }
+        0
+    }
+}
