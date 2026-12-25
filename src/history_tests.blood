@@ -1,0 +1,100 @@
+namespace flipbook
+
+priv fn rec(hash: str, subject: str, body: str, patch: str) -> str {
+    "\u{1}$hash\u{0}Ann\u{0}1700000000\u{0}$subject\u{0}$body\u{2}\n\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n$patch"
+}
+
+/// Three versions, newest first as git writes them.
+priv fn sample() -> str {
+    let c = rec("ccc", "third", "", "@@ -1,4 +1,3 @@\n one\n-let total = 1;\n+let total = 2;\n-gone\n three\n")
+    let b = rec("bbb", "second", "", "@@ -1,3 +1,4 @@\n one\n let total = 1;\n+gone\n three\n")
+    let a = rec("aaa", "first", "", "@@ -0,0 +1,3 @@\n+one\n+let total = 1;\n+three\n")
+    "$c$b$a"
+}
+
+pub fn sample_film() -> Film { parse_log(std.bytes.of_str(sample()), "f.ts", false) }
+
+priv fn texts(f: Film, v: u64) -> str {
+    let out = ""
+    for id in f.vers[v].rows { out.push(f.lives[id.to_u64()].text); out.push("|") }
+    out
+}
+
+test "versions run oldest first with the right text" {
+    let f = sample_film()
+    assert f.vers.len() == 3
+    assert texts(f, 0) == "one|let total = 1;|three|"
+    assert texts(f, 1) == "one|let total = 1;|gone|three|"
+    assert texts(f, 2) == "one|let total = 2;|three|"
+    assert f.vers[2].adds == 1 && f.vers[2].dels == 2
+}
+
+test "an edited line keeps its lineage and a new one starts its own" {
+    let f = sample_film()
+    let old: u32 = f.vers[1].rows[1]
+    let new: u32 = f.vers[2].rows[1]
+    assert old != new
+    assert f.lives[new.to_u64()].root == f.lives[old.to_u64()].root
+    assert f.lives[new.to_u64()].prev == old
+    assert f.lives[f.vers[1].rows[2].to_u64()].prev == NONE
+}
+
+test "a cut log drops its unfinished oldest version" {
+    let f = parse_log(std.bytes.of_str(sample()), "f.ts", true)
+    assert f.vers.len() == 2
+}
+
+test "a merge takes its title from the body" {
+    let f = parse_log(std.bytes.of_str(rec("m", "Merge pull request #7 from x", "\nAdd the thing\n\nmore", "@@ -0,0 +1 @@\n+a\n")), "f", false)
+    assert f.vers[0].subject == "Add the thing"
+}
+
+test "escape codes, bidi overrides and bad UTF-8 never reach the screen" {
+    let s = clean(std.bytes.of_str("a\u{1b}[31mb\u{7}\u{202e}c\u{9b}d"), 4)
+    for c in s.chars() { assert c >= 0x20 && c != 0x7f && !(c >= 0x80 && c < 0xa0) && c != 0x202e }
+    let raw: [u8; 4] = [0x61, 0xff, 0xfe, 0x62]
+    assert clean(raw, 4).starts_with("a")
+    assert clean(std.bytes.of_str("\tx"), 4) == "    x"
+}
+
+test "broken logs parse to something or nothing, never a crash" {
+    let whole = sample()
+    let b: [u8] = std.bytes.of_str(whole)
+    for n in 0..b.len() {
+        assert parse_log(b[0..n], "f", false).vers.len() <= 3
+        assert parse_log(b[n..b.len()], "f", false).vers.len() <= 3
+    }
+}
+
+test "git runs on a missing file and says why" {
+    provide { std.sys.Host } {
+        let why = try { let _ = load("/nonexistent-dir/x.ts")?; "" } catch { LoadError { why } => why }
+        assert !why.is_empty()
+    }
+}
+
+test "a folder is refused" {
+    provide { std.sys.Host } {
+        let why = try { let _ = load("/")?; "" } catch { LoadError { why } => why }
+        assert why.contains("folder")
+    }
+}
+
+test "copied text keeps its tabs and full length" {
+    let long = ""
+    for _ in 0..90 { long.push("0123456789") }
+    let f = parse_log(std.bytes.of_str(rec("t", "tabs", "", "@@ -0,0 +1,3 @@\n+\tif x:\n+$long\n+plain\n")), "f", false)
+    let rows: Vec<u32> = f.vers[0].rows.clone()
+    assert f.lives[rows[0].to_u64()].text == "    if x:"
+    assert f.text_of(rows[0]) == "\tif x:"
+    assert f.text_of(rows[1]) == long
+    assert f.text_of(rows[2]) == "plain"
+}
+
+test "each version knows its path, through renames" {
+    let mv = "\u{1}m\u{0}A\u{0}1\u{0}move\u{0}\u{2}\n\ndiff --git a/f b/new dir/f\nsimilarity index 100%\nrename from f\nrename to new dir/f\n"
+    let odd = "\u{1}o\u{0}A\u{0}1\u{0}odd\u{0}\u{2}\n\ndiff --git x\n--- a/new dir/f\t\n+++ b/new dir/f\t\n@@ -1 +1 @@\n-a\n+b\n"
+    let f = parse_log(std.bytes.of_str("$odd$mv${rec("a", "first", "", "@@ -0,0 +1 @@\n+a\n")}"), "f", false)
+    assert f.vers[0].path == "f"
+    assert f.vers[1].path == "new dir/f" && f.vers[2].path == "new dir/f"
+}
