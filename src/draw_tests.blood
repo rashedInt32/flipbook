@@ -1,0 +1,35 @@
+namespace flipbook
+
+test "any jump draws at any size, with every effect running" {
+    let sizes: [(u64, u64); 8] = [(1, 1), (7, 3), (20, 11), (24, 12), (40, 14), (80, 24), (150, 46), (300, 90)]
+    for s in sizes {
+        let (cols, rows) = s
+        let r = Reel.new(wild_film(60), 0.0, code_rows(rows))
+        let g = terminal.new_grid(cols, rows)
+        let t: f64 = 0.0
+        for step in 0..160 {
+            t += 0.0166 * (1 + noise(step, 1) % 12).to_f64()
+            let dice: u32 = noise(step, 2) % 11
+            if dice < 4 { r.go(noise(step, 3).to_u64() % r.len()) }
+            else if dice == 4 { r.cursor = noise(step, 4).to_u64() % std.num.max<u64>(r.lines(), 1); r.toggle_pin() }
+            else if dice == 5 { r.toggle_play() }
+            else if dice == 6 { r.hover = .Some((noise(step, 5).to_u64() % rail(cols).1).to_f32()) }
+            else if dice == 7 { r.birth() }
+            else if dice == 8 { r.scroll(noise(step, 6).to_f32() / 100000.0 - 80.0) }
+            else if dice == 9 { r.next_wait() }
+            else { r.help = !r.help }
+            let _ = r.tick(t)
+            draw(mut g, r)
+            assert terminal.verify_invariants(g) && r.cur < r.len()
+        }
+    }
+}
+
+test "every column of the timeline maps to a version, ends included" {
+    let r = Reel.new(wild_film(60), 0.0, 20)
+    for cols in 1..200 {
+        let (x0, w) = rail(cols)
+        assert version_at(r, cols, x0) == 0
+        if w > 1 { assert version_at(r, cols, x0 + w - 1) == 59 }
+    }
+}

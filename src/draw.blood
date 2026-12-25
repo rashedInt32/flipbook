@@ -1,0 +1,582 @@
+/// Draws one frame of the reel. Everything here is a function of the reel and its clock.
+namespace flipbook
+
+pub const TOP: u64 = 3
+pub const BOTTOM: u64 = 7
+priv const BARS: u64 = 4
+/// Columns left of the code: line number, heat bar, gap.
+priv const GUTTER: u64 = 8
+/// Columns right of the code: gap and minimap.
+priv const MAP: u64 = 3
+priv const GLITCH: str = "#%&*+=<>/?!$:~^"
+
+pub fn code_rows(rows: u64) -> u64 { if rows > TOP + BOTTOM + 1 { rows - TOP - BOTTOM } else { 1 } }
+
+/// The timeline's first column and width.
+pub fn rail(cols: u64) -> (u64, u64) { if cols > 8 { (3, cols - 6) } else { (0, std.num.max<u64>(cols, 1)) } }
+
+pub fn version_at(r: Reel, cols: u64, col: u64) -> u64 {
+    let (x0, w) = rail(cols)
+    let x: u64 = std.num.min(if col > x0 { col - x0 } else { 0 }, w - 1)
+    if w < 2 { return 0 }
+    // The same split the bars use, so a click lands on the bar under it.
+    if r.len() <= w { return x * r.len() / w }
+    (x * (r.len() - 1) + (w - 1) / 2) / (w - 1)
+}
+
+priv fn column_of(r: Reel, w: u64, v: f32) -> f32 {
+    if r.len() < 2 { return (w - 1).to_f32() }
+    v * (w - 1).to_f32() / (r.len() - 1).to_f32()
+}
+
+/// The span of versions drawn in column `x`. Neighbours share columns when versions are few.
+priv fn bucket(r: Reel, w: u64, x: u64) -> (u64, u64) {
+    let n: u64 = r.len()
+    if n <= w {
+        let v: u64 = x * n / w
+        (v, v + 1)
+    } else {
+        let a: u64 = x * n / w
+        (a, std.num.max(a + 1, (x + 1) * n / w))
+    }
+}
+
+/// Draws `s` in at most `max` columns and returns the column after it.
+priv fn put(mut g: terminal.Grid, col: u64, row: u64, max: u64, s: str, st: terminal.Style) -> u64 {
+    if row >= g.rows || col >= g.cols { return col }
+    terminal.put_str_clipped(mut g, col, row, std.num.min(max, g.cols - col), s, st)
+}
+
+priv fn glyph(mut g: terminal.Grid, col: u64, row: u64, ch: u32, st: terminal.Style) {
+    terminal.put_char(mut g, col, row, std.text.Char(ch), st)
+}
+
+/// How many bytes `c` takes in UTF-8.
+priv fn bytes_of(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+priv fn columns(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c < 128 { 1 } else { ui.tokens.scalar_width(c) } }
+    n
+}
+
+priv fn fade(since: f64, span: f64) -> f32 {
+    if since < 0.0 || since >= span { return 0.0 }
+    let u: f32 = 1.0 - (since / span).to_f32()
+    u * u
+}
+
+priv fn ease_out(u: f32) -> f32 { let k: f32 = 1.0 - clamp01(u); 1.0 - k * k * k }
+
+/// How recent a wording is at the version shown: 1 written here, near 0 after a few versions.
+priv fn heat_of(r: Reel, life: u32) -> f32 {
+    let age: u64 = r.cur - std.num.min(r.film.lives[life.to_u64()].born.to_u64(), r.cur)
+    // Longer films cool a little slower, so "recent" stays a few percent of the film.
+    let slow: f32 = std.f32.clamp(r.len().to_f32() * 0.015, 1.5, 7.0)
+    std.f32.exp(-age.to_f32() / slow)
+}
+
+/// Swaps in a stray character while a cell is still being decided.
+priv fn glitch(seed: u64, t: f64) -> u32 {
+    GLITCH.byte(noise(seed, (t * 28.0).to_u64()).to_u64() % GLITCH.len()).to_u32()
+}
+
+priv fn tint_of(m: Mark) -> u32 {
+    match m { .Born => OLIVE, .Restored => IRIS, .Edited => GOLD, .Still => INK }
+}
+
+/// The look of a line's text this frame.
+@derive(Copy)
+priv struct Pass {
+    mark: Mark = .Still
+    /// Seconds since the change began to play; below 0 it has not been seen yet.
+    since: f64 = 9.0
+    wash: Option<u32> = .None
+    /// Bytes shared with the wording shown before, at each end: an edit plays only between them.
+    head: u64 = 0
+    tail: u64 = 0
+    /// How far the opening fade has come.
+    shown: f32 = 1.0
+}
+
+/// The longest edit that scrambles. A longer one is swept with light instead.
+priv const SCRAMBLE: u64 = 20
+
+/// The lexer takes method names such as `.string` and `.object` for type keywords.
+priv fn tone_at(tone: syntax.Tone, text: [u8], from: u64, to: u64) -> syntax.Tone {
+    if tone is .Keyword && from > 0 && text[from - 1] == '.' {
+        if to < text.len() && text[to] == '(' { .Function } else { .Property }
+    } else { tone }
+}
+
+priv fn draw_text(mut g: terminal.Grid, r: Reel, line: u64, y: u64, x0: u64, w: u64, p: Pass) {
+    let id: u64 = r.film.vers[r.cur].rows[line].to_u64()
+    let text: view str = r.film.lives[id].text
+    let n: u64 = text.len()
+    let base: u32 = p.wash ?? r.ground
+    let fresh: bool = p.mark is .Born | .Restored
+    let tint: u32 = tint_of(p.mark)
+    if fresh && p.since < 0.0 {
+        // Not seen yet: a still mark that something is about to be written here.
+        soft_edge(mut g, x0, y, 0, w, base, tint, 0.16)
+        return
+    }
+    // The wipe that writes a new line runs a fixed time however long the line is.
+    let front: f32 = if fresh { ease_out((p.since / 0.38).to_f32()) * (std.num.min(n, w).to_f32() + 6.0) } else { 1.0e9 }
+    let glow: f32 = if p.mark is .Still { 0.0 } else if p.since < 0.0 { 0.45 } else { fade(p.since, GLOW) }
+    let span: u64 = n - std.num.min(n, p.head + p.tail)
+    let small: bool = span <= SCRAMBLE
+    let sweep: f32 = p.head.to_f32() + ease_out((p.since / 0.42).to_f32()) * (std.num.min(span, w).to_f32() + 5.0)
+    let cut: bool = n > w && columns(text) > w
+    let col: u64 = 0
+    let k: u64 = r.span_at[line]
+    let k_end: u64 = r.span_at[line + 1]
+    let at: u64 = 0
+    for c in text.chars() {
+        if col >= w { break }
+        while k < k_end && r.spans[k].end <= at { k += 1 }
+        let tone: syntax.Tone = if k < k_end && r.spans[k].start <= at {
+            tone_at(r.spans[k].tone, std.bytes.of_str(text), r.spans[k].start, r.spans[k].end)
+        } else { .Plain }
+        let width: u64 = if c < 128 { 1 } else { ui.tokens.scalar_width(c) }
+        let here: f32 = col.to_f32()
+        let ink: u32 = tone_ink(tone)
+        let bg: Option<u32> = p.wash
+        let ch: u32 = c
+        if fresh {
+            if here > front { ch = 0x20 }
+            else {
+                // The writing edge burns white, then the line cools into its own colours.
+                let edge: f32 = clamp01(1.0 - (front - here) / 7.0)
+                ink = mix(mix(ink, mix(tint, 0xffffff, 0.35), glow * 0.85), 0xffffff, edge)
+                if glow > 0.01 { bg = .Some(mix(base, tint, glow * 0.34 + edge * 0.40)) }
+            }
+        } else if p.mark is .Edited && at >= p.head && at + p.tail < n {
+            if p.since < 0.0 { bg = .Some(mix(base, tint, 0.16)) }
+            else if small {
+                if c != 0x20 && p.since < 0.06 + 0.26 * noise01(id, col).to_f64() { ch = glitch(id * 131 + col, r.now) }
+                ink = mix(ink, 0xffffff, glow * 0.75)
+                if glow > 0.01 { bg = .Some(mix(base, tint, glow * 0.50)) }
+            } else {
+                let edge: f32 = clamp01(1.0 - (sweep - here).abs() / 6.0)
+                let lit: f32 = if here <= sweep { glow } else { 0.0 }
+                ink = mix(mix(if here <= sweep { ink } else { mix(ink, base, 0.45) }, mix(tint, 0xffffff, 0.35), lit * 0.7), 0xffffff, edge)
+                if lit > 0.01 || edge > 0.0 { bg = .Some(mix(base, tint, lit * 0.30 + edge * 0.35)) }
+            }
+        }
+        if p.shown < 1.0 { ink = mix(r.ground, ink, p.shown) }
+        if cut && col + 8 > w { ink = mix(ink, base, (col + 9 - w).to_f32() / 9.0) }
+        if width > 0 && col + width <= w { glyph(mut g, x0 + col, y, ch, style(ink, bg)) }
+        col += width
+        at += bytes_of(c)
+    }
+    // The glow runs past the text and thins out, so a new block has a soft edge.
+    if fresh && glow > 0.01 && front >= col.to_f32() { soft_edge(mut g, x0, y, col, w, base, tint, glow * 0.34) }
+}
+
+priv fn soft_edge(mut g: terminal.Grid, x0: u64, y: u64, from: u64, w: u64, base: u32, tint: u32, power: f32) {
+    let reach: u64 = 18
+    for k in 0..reach {
+        if from + k >= w { break }
+        let thin: f32 = 1.0 - k.to_f32() / reach.to_f32()
+        glyph(mut g, x0 + from + k, y, 0x20, style(INK, .Some(mix(base, tint, power * thin * thin))))
+    }
+}
+
+/// A removed line burning out. `since` counts from when its fire starts.
+priv fn draw_ghost(mut g: terminal.Grid, r: Reel, life: u32, since: f64, y: u64, x0: u64, w: u64) {
+    let t: f32 = std.num.max<f64>(since / GHOST, 0.0).to_f32()
+    let col: u64 = 0
+    for c in r.film.lives[life.to_u64()].text.chars() {
+        if col >= w { break }
+        let width: u64 = if c < 128 { 1 } else { ui.tokens.scalar_width(c) }
+        // Each character burns out at its own moment: whole, then an ember, then nothing.
+        let left: f32 = 0.15 + 0.85 * noise01(life.to_u64(), col) - t
+        if c != 0x20 && width > 0 && left > 0.0 && col + width <= w {
+            let hot: f32 = clamp01(1.0 - t * 1.4)
+            let ink: u32 = mix(mix(r.ground, LOVE, 0.40 + left), 0xffffff, hot * hot * 0.5)
+            let bg: Option<u32> = if hot > 0.05 { .Some(mix(r.ground, LOVE, hot * 0.28)) } else { .None }
+            let ch: u32 = if left > 0.22 { c } else if left > 0.1 { 0xb7 } else { 0x2e }
+            glyph(mut g, x0 + col, y, ch, style(ink, bg))
+        }
+        col += width
+    }
+}
+
+priv fn right_number(mut g: terminal.Grid, end: u64, y: u64, v: u64, st: terminal.Style) {
+    let x: u64 = end
+    let left: u64 = v
+    loop {
+        if x == 0 { break }
+        x -= 1
+        glyph(mut g, x, y, '0' + (left % 10).to_u32(), st)
+        left /= 10
+        if left == 0 { break }
+    }
+}
+
+/// The row of the view that place `y` falls on.
+priv fn row_of(r: Reel, y: f32) -> Option<u64> {
+    let fy: f32 = std.f32.round(y - r.cam.x)
+    if fy < 0.0 || fy >= r.view.to_f32() { .None } else { .Some(fy.to_u64()) }
+}
+
+priv fn draw_line(mut g: terminal.Grid, r: Reel, i: u64, row: u64, w: u64) {
+    let id: u32 = r.film.vers[r.cur].rows[i]
+    let life: view Life = r.film.lives[id.to_u64()]
+    let root: u64 = life.root.to_u64()
+    let since: f64 = r.now - r.mark_at[root]
+    let mark: Mark = if since < GLOW { r.mark[root] } else { .Still }
+    let fresh: bool = mark is .Born | .Restored
+    let y: u64 = TOP + row
+    let pinned: bool = life.root == r.pin
+    let wash: Option<u32> = if pinned { .Some(mix(r.ground, IRIS, 0.24)) } else if i == r.cursor { .Some(mix(r.ground, FOAM, 0.10)) } else { .None }
+    if wash is .Some(c) { terminal.fill_rect(mut g, terminal.rect(GUTTER - 1, y, w + 1, 1), std.text.Char(0x20), style(INK, .Some(c))) }
+    let p = Pass { mark, wash }
+    p.since = since
+    if fresh && since >= 0.0 {
+        // New lines write themselves top to bottom, a beat apart.
+        let run: u64 = 0
+        while run < 14 && run < i && r.mark_at[r.root_at(i - 1 - run).to_u64()] == r.mark_at[root] { run += 1 }
+        p.since = std.num.max<f64>(since - 0.018 * run.to_f64(), 0.0)
+    } else if mark is .Edited && r.from[root] != NONE {
+        let (a, b) = shared_ends(std.bytes.of_str(life.text), std.bytes.of_str(r.film.lives[r.from[root].to_u64()].text))
+        p.head = a
+        p.tail = b
+    }
+    let intro: f64 = r.now - r.start
+    if intro < INTRO { p.shown = ease_out(((intro - 0.15 * row.to_f64() / r.view.to_f64()) / (INTRO - 0.15)).to_f32()) }
+    let heat: f32 = if since < 0.0 { 0.0 } else { heat_of(r, id) }
+    right_number(mut g, GUTTER - 3, y, i + 1, style(if i == r.cursor || pinned { FOAM } else { mix(FAINT, r.ground, 0.30) }, .None))
+    let bar: u32 = ember(heat, r.ground)
+    let lit: u32 = if pinned { mix(IRIS, 0xffffff, 0.35) }
+        else if since < 0.0 { tint_of(mark) }
+        else if !(mark is .Still) { mix(bar, 0xffffff, fade(since, GLOW)) }
+        else { bar }
+    glyph(mut g, GUTTER - 2, y, if pinned { 0x25c6 } else { 0x258e }, style(lit, .None))
+    draw_text(mut g, r, i, y, GUTTER, w, p)
+}
+
+priv fn draw_code(mut g: terminal.Grid, r: Reel) {
+    let h: u64 = r.view
+    if g.cols < GUTTER + MAP + 8 { return }
+    let w: u64 = g.cols - GUTTER - MAP
+    let cam: f32 = r.cam.x
+    let n: u64 = r.lines()
+    let taken: Vec<bool> = Vec.filled<bool>(h, false)
+    let reach: f32 = r.sway + r.slack() + 2.0
+    let lo: u64 = std.f32.max(cam - reach, 0.0).to_u64()
+    let hi: u64 = std.num.min(n, std.f32.max(cam + h.to_f32() + reach, 0.0).to_u64())
+    // Survivors claim rows first, then lines burning in their graves, then new lines, then loose
+    // ghosts. So a line sliding home is never hidden, and new text waits for its place.
+    for phase in 0..2 {
+        for i in lo..hi {
+            let root: u64 = r.root_at(i).to_u64()
+            let fresh: bool = r.mark[root] is .Born | .Restored && r.now - r.mark_at[root] < GLOW
+            if fresh != (phase == 1) { continue }
+            let .Some(row) = row_of(r, r.place(i)) else { continue }
+            if taken[row] { continue }
+            taken[row] = true
+            draw_line(mut g, r, i, row, w)
+        }
+        if phase == 1 { break }
+        for k in 0..r.graves.len() {
+            let v: view Grave = r.graves[k]
+            if v.t0 == HELD { continue }
+            let since: f64 = r.now - v.t0 - OPEN
+            for j in 0..v.lives.len() + if v.more > 0 { 1u64 } else { 0u64 } {
+                // Burnt out: whatever takes its place may show.
+                if since >= GHOST * 0.7 { break }
+                let .Some(at) = r.grave_place(k, j) else { continue }
+                let .Some(row) = row_of(r, at) else { continue }
+                if taken[row] { continue }
+                taken[row] = true
+                if j < v.lives.len() { draw_ghost(mut g, r, v.lives[j], since, TOP + row, GUTTER, w) }
+                else {
+                    let ink: u32 = mix(LOVE, r.ground, clamp01((since / GHOST).to_f32() * 1.3))
+                    let _ = put(mut g, GUTTER, TOP + row, w, "+${v.more} more removed", style(ink, .None))
+                }
+            }
+        }
+    }
+    for gh in r.ghosts {
+        let .Some(row) = row_of(r, gh.y) else { continue }
+        if taken[row] { continue }
+        taken[row] = true
+        draw_ghost(mut g, r, gh.life, r.now - gh.at, TOP + row, GUTTER, w)
+    }
+    if n == 0 { let _ = put(mut g, GUTTER, TOP + h / 2, w, "the file is empty or deleted here", style(FAINT, .None)) }
+    draw_waits(mut g, r)
+    draw_map(mut g, r)
+}
+
+/// Counts at the edges for changes above and below that nobody has seen yet. They don't move, so
+/// waiting costs nothing.
+priv fn draw_waits(mut g: terminal.Grid, r: Reel) {
+    // Playback moves on before anyone could go and look.
+    if r.playing { return }
+    let up: u64 = 0
+    let down: u64 = 0
+    for l in r.waits {
+        if l.to_f32() < r.cam.to { up += 1 } else if l.to_f32() >= r.cam.to + r.view.to_f32() { down += 1 }
+    }
+    if up > 0 { edge_note(mut g, "↑ $up ${if up == 1 { "change" } else { "changes" }}", TOP - 1) }
+    if down > 0 { edge_note(mut g, "↓ $down ${if down == 1 { "change" } else { "changes" }}  tab", TOP + r.view) }
+}
+
+priv fn edge_note(mut g: terminal.Grid, s: str, y: u64) {
+    let len: u64 = columns(s)
+    if len + MAP + 2 < g.cols { let _ = put(mut g, g.cols - MAP - len, y, len, s, style(GOLD, .None)) }
+}
+
+/// The whole file in one column, two slices to a cell, each as hot as its hottest line.
+priv fn draw_map(mut g: terminal.Grid, r: Reel) {
+    let h: u64 = r.view
+    let n: u64 = r.lines()
+    if n == 0 { return }
+    let x: u64 = g.cols - 2
+    // Files shorter than the screen draw one line per slice, so growth shows as growth.
+    let slices: u64 = std.num.min(h * 2, n)
+    let heat: Vec<u32> = Vec.filled<u32>(h * 2, r.ground)
+    for s in 0..slices {
+        let a: u64 = s * n / slices
+        let b: u64 = std.num.max(a + 1, (s + 1) * n / slices)
+        let hot: f32 = 0.0
+        let flash: f32 = 0.0
+        let wait: Option<u32> = .None
+        for i in a..b {
+            let id: u32 = r.film.vers[r.cur].rows[i]
+            let root: u64 = r.film.lives[id.to_u64()].root.to_u64()
+            let since: f64 = r.now - r.mark_at[root]
+            if since < 0.0 { wait = .Some(tint_of(r.mark[root])); continue }
+            hot = std.f32.max(hot, heat_of(r, id))
+            flash = std.f32.max(flash, fade(since, GLOW))
+        }
+        for v in r.graves { if v.t0 == HELD && std.num.min(v.at, n - 1) >= a && std.num.min(v.at, n - 1) < b && wait is .None { wait = .Some(LOVE) } }
+        let seen: bool = b.to_f32() > r.cam.x && a.to_f32() < r.cam.x + h.to_f32()
+        let calm: u32 = mix(ember(hot, r.ground), r.ground, if seen { 0.0 } else { 0.45 })
+        heat[s] = if wait is .Some(c) { mix(c, 0xffffff, 0.25) } else { mix(calm, 0xffffff, flash * 0.6) }
+    }
+    for row in 0..(slices + 1) / 2 {
+        let top: u32 = heat[row * 2]
+        let low: bool = row * 2 + 1 < slices
+        glyph(mut g, x, TOP + row, 0x2580, style(top, if low { .Some(heat[row * 2 + 1]) } else { .None }))
+    }
+}
+
+/// `2026-12-24` for a Unix time.
+pub fn day(at: i64) -> str {
+    let d = std.time.civil_from_days(std.num.clamp<i64>(at, 0, 253_402_300_799) / 86400)
+    let m: u8 = d.month
+    let dd: u8 = d.day
+    "${d.year}-${if m < 10 { "0" } else { "" }}$m-${if dd < 10 { "0" } else { "" }}$dd"
+}
+
+/// Text that resolves out of noise from left to right.
+priv fn decode(mut g: terminal.Grid, x: u64, y: u64, max: u64, s: str, since: f64, now: f64, ink: u32, ground: u32) -> u64 {
+    if since > 0.42 { return put(mut g, x, y, max, s, style(ink, .None)) }
+    let col: u64 = 0
+    for c in s.chars() {
+        let width: u64 = if c < 128 { 1 } else { ui.tokens.scalar_width(c) }
+        if col + width > max { break }
+        let due: f64 = 0.004 * std.num.min(col, 60).to_f64() + 0.16 * noise01(col, 7).to_f64()
+        let done: bool = since > due
+        let ch: u32 = if done || c == 0x20 || width != 1 { c } else { glitch(col, now) }
+        if width > 0 { glyph(mut g, x + col, y, ch, style(if done { ink } else { mix(ground, IRIS, 0.75) }, .None)) }
+        col += width
+    }
+    col
+}
+
+priv fn draw_head(mut g: terminal.Grid, r: Reel) {
+    if g.cols < 24 { return }
+    let v: view Version = r.film.vers[r.cur]
+    let count = "${std.f32.clamp(std.f32.round(r.head.x), 0.0, (r.len() - 1).to_f32()).to_u64() + 1} / ${r.len()}"
+    let cx: u64 = g.cols - 2 - std.num.min(count.len(), g.cols - 4)
+    let hue: u32 = tide(r.head.x / std.num.max<u64>(r.len() - 1, 1).to_f32())
+    let _ = put(mut g, cx, 0, g.cols, count, style_attr(hue, .None, terminal.ATTR_BOLD))
+    let x: u64 = 2
+    let icon: str = if r.playing { "▶ " } else { "◼ " }
+    x = put(mut g, x, 0, 3, icon, style(hue, .None))
+    x = put(mut g, x, 0, cx - x - 1, clean(std.bytes.of_str(r.film.name), 1), style_attr(BRIGHT, .None, terminal.ATTR_BOLD))
+    if x + 30 < cx {
+        x += 2
+        x = put(mut g, x, 0, 8, v.hash[0..std.num.min(v.hash.len(), 7)], style(FAINT, .None)) + 2
+        x = put(mut g, x, 0, 10, day(v.at), style(FAINT, .None)) + 2
+        if x + 4 < cx { let _ = put(mut g, x, 0, cx - x - 2, v.author, style(mix(FOAM, FAINT, 0.35), .None)) }
+    }
+    let stats: u64 = 0
+    if g.cols > 50 {
+        let plus = "+${v.adds}"
+        let minus = "-${v.dels}"
+        stats = plus.len() + minus.len() + 3
+        let sx: u64 = g.cols - stats
+        let _ = put(mut g, sx, 1, 12, plus, style(OLIVE, .None))
+        let _ = put(mut g, sx + plus.len() + 1, 1, 12, minus, style(LOVE, .None))
+    }
+    let _ = decode(mut g, 4, 1, g.cols - 6 - stats, v.subject, r.now - r.title_at, r.now, BRIGHT, r.ground)
+}
+
+priv fn draw_rail(mut g: terminal.Grid, r: Reel) {
+    if g.rows < TOP + BOTTOM + 1 { return }
+    let base: u64 = g.rows - BOTTOM
+    let (x0, w) = rail(g.cols)
+    let n: u64 = r.len()
+    let peak: f32 = 1.0
+    for v in r.film.vers { peak = std.f32.max(peak, std.f32.ln(1.0 + (v.adds + v.dels).to_f32())) }
+    let head: f32 = column_of(r, w, r.head.x)
+    let focus: f32 = if r.hover is .Some(x) { x } else { head }
+    let speed: f32 = clamp01(r.head.v.abs() * w.to_f32() / n.to_f32() / 90.0)
+    let trail: f32 = if r.head.v >= 0.0 { -1.0 } else { 1.0 }
+    let intro: f32 = (r.now - r.start).to_f32()
+    for x in 0..w {
+        let (a, b) = bucket(r, w, x)
+        let adds: u32 = 0
+        let dels: u32 = 0
+        let tall: f32 = 0.0
+        for v in a..std.num.min(b, n) {
+            let q: view Version = r.film.vers[v]
+            adds += q.adds
+            dels += q.dels
+            tall = std.f32.max(tall, std.f32.ln(1.0 + (q.adds + q.dels).to_f32()) / peak)
+        }
+        let fx: f32 = x.to_f32()
+        // Bars rise like a wave under the pointer and around a moving playhead.
+        let d: f32 = (fx - focus) / 5.0
+        let lift: f32 = std.f32.exp(-d * d) * std.f32.max(r.swell.x, speed)
+        let grown: f32 = ease_out((intro - 0.3 * fx / w.to_f32()) / 0.5)
+        let units: f32 = clamp01((0.10 + 0.62 * tall) * (1.0 + 0.55 * lift) + 0.10 * lift) * grown * (BARS * 8).to_f32()
+        let level: u64 = std.num.max<u64>(units.to_u64(), if grown > 0.0 { 1 } else { 0 })
+        let share: f32 = if adds + dels == 0 { 0.0 } else { dels.to_f32() / (adds + dels).to_f32() }
+        let hue: u32 = mix(tide(fx / w.to_f32()), LOVE, clamp01(share * 1.6 - 0.6))
+        let gone: bool = a.to_f32() <= r.head.x + 0.5
+        let ink: u32 = mix(mix(hue, r.ground, if gone { 0.22 } else { 0.74 }), 0xffffff, lift * 0.30)
+        let behind: f32 = (fx - head) * trail
+        if behind >= 0.0 && speed > 0.02 { ink = mix(ink, 0xffffff, std.f32.exp(-behind / (3.0 + 14.0 * speed)) * speed) }
+        if r.pin != NONE && r.life_map.len() == n {
+            let alive = false
+            for v in a..std.num.min(b, n) { if r.life_map[v] != 0 { alive = true } }
+            if !alive { ink = mix(ink, r.ground, 0.75) }
+        }
+        let near: f32 = clamp01(1.0 - (fx - head).abs())
+        ink = mix(ink, 0xffffff, near)
+        for k in 0..BARS {
+            let floor: u64 = (BARS - 1 - k) * 8
+            let fill: u64 = if level > floor { std.num.min(level - floor, 8) } else { 0 }
+            // Taller parts of a bar burn brighter.
+            let st = style(mix(mix(ink, r.ground, 0.28), ink, (BARS - k).to_f32() / BARS.to_f32()), .None)
+            if fill > 0 { terminal.put_eighth_v(mut g, x0 + x, base + 1 + k, fill.to_u8(), st) }
+        }
+    }
+    let ruler: u64 = base + BARS + 1
+    for x in 0..w { glyph(mut g, x0 + x, ruler, 0x2500, style(mix(FAINT, r.ground, 0.6), .None)) }
+    if r.pin != NONE && r.life_map.len() == n {
+        // The pinned line's own life: a thread from birth to death, with a bead at each edit.
+        for x in 0..w {
+            let (a, b) = bucket(r, w, x)
+            let best: u8 = 0
+            for v in a..std.num.min(b, n) { best = std.num.max(best, r.life_map[v]) }
+            let first: bool = x == 0 || { let (pa, _) = bucket(r, w, x - 1); pa != a }
+            if best == 2 && first { glyph(mut g, x0 + x, ruler, 0x25c6, style(mix(IRIS, 0xffffff, 0.4), .None)) }
+            else if best > 0 { glyph(mut g, x0 + x, ruler, 0x2501, style(IRIS, .None)) }
+        }
+    }
+    let hx: u64 = x0 + std.f32.clamp(std.f32.round(head), 0.0, (w - 1).to_f32()).to_u64()
+    glyph(mut g, hx, ruler, 0x25b2, style_attr(0xffffff, .None, terminal.ATTR_BOLD))
+    draw_foot(mut g, r, x0, w, ruler + 1)
+}
+
+priv fn draw_foot(mut g: terminal.Grid, r: Reel, x0: u64, w: u64, y: u64) {
+    if r.hover is .Some(hx) {
+        let v: u64 = version_at(r, g.cols, x0 + hx.to_u64())
+        let q: view Version = r.film.vers[v]
+        let tip = "${day(q.at)}  ${q.subject}"
+        let len: u64 = std.num.min(columns(tip), w)
+        let at: u64 = std.num.min(hx.to_u64() - std.num.min(hx.to_u64(), len / 2), w - len)
+        let _ = put(mut g, x0 + at, y, len, tip, style(mix(r.ground, INK, clamp01(r.swell.x)), .None))
+        return
+    }
+    let msg: str = if r.now - r.note_at < 2.5 { r.note.clone() }
+        else if r.pin != NONE && r.pos[r.pin.to_u64()] == NONE { "the pinned line does not exist here" }
+        else if r.pin != NONE && r.hosted { "n N  edits   b  birth   y  copy line   o  open this version   c  commit" }
+        else if r.pin != NONE { "n N  next, previous edit   b  birth   y  copy line   esc  let go" }
+        else if w < 60 { "space play  ? keys" }
+        else { "← →  step   space  play   enter  pin line   drag the timeline   ?  keys   q  quit" }
+    let _ = put(mut g, x0, y, w, msg, style(mix(FAINT, INK, fade(r.now - r.note_at, 2.5) * 0.9), .None))
+    if r.playing {
+        let pace = "${if r.pace >= 1.0 { "${r.pace.to_u64()}x" } else { "1/${(1.0 / r.pace).to_u64()}x" }}"
+        let _ = put(mut g, x0 + w - std.num.min(pace.len(), w), y, 6, pace, style(OLIVE, .None))
+    }
+}
+
+/// A ring of light that runs outward from the pinned line when it is pinned or born.
+priv fn draw_ripple(mut g: terminal.Grid, r: Reel) {
+    let t: f32 = (r.now - r.ripple_at).to_f32()
+    if t < 0.0 || t.to_f64() >= RIPPLE || g.cols < GUTTER + MAP + 8 { return }
+    let home: f32 = r.view.to_f32() / 2.0
+    if r.pin != NONE && r.pos[r.pin.to_u64()] != NONE { home = r.place(r.pos[r.pin.to_u64()].to_u64()) - r.cam.x }
+    let radius: f32 = ease_out(t / RIPPLE.to_f32()) * g.cols.to_f32() * 0.62
+    let power: f32 = (1.0 - t / RIPPLE.to_f32()) * 0.55
+    let hue: u32 = IRIS
+    for row in 0..r.view {
+        let dy: f32 = (row.to_f32() - home) * 2.1
+        for x in GUTTER - 1..g.cols - MAP {
+            let dx: f32 = x.to_f32() - GUTTER.to_f32()
+            let d: f32 = (std.f32.hypot(dx, dy) - radius) / 5.0
+            if d > 2.2 || d < -2.2 { continue }
+            let k: f32 = std.f32.exp(-d * d) * power
+            if k < 0.02 { continue }
+            let c: terminal.Cell = terminal.cell(g, x, TOP + row)
+            let bg: u32 = match terminal.unpack_bg(c.b) {
+                .Rgb { r: cr, g: cg, b: cb } => cr.to_u32() << 16 | cg.to_u32() << 8 | cb.to_u32(),
+                _ => r.ground,
+            }
+            let lit: [u64; 1] = [terminal.pack_cell_b(terminal.unpack_fg(c.b), terminal.hex_color(mix(bg, hue, k)))]
+            let same: [u64; 1] = [c.a]
+            if terminal.unpack_width(c.a) == 1 { let _ = terminal.put_lanes(mut g, TOP + row, x, same, lit) }
+        }
+    }
+}
+
+priv fn draw_help(mut g: terminal.Grid, r: Reel) {
+    let lines: [str; 16] = [
+        "← →  h l       one version back, forward",
+        "shift ← →  H L ten versions",
+        "0  $           first, last version",
+        "space          play or pause",
+        "+  -           faster, slower",
+        "↑ ↓  k j       move the cursor",
+        "ctrl-u ctrl-d  half a screen",
+        "tab            next change you haven't seen",
+        "enter          pin the line, or let it go",
+        "n  N           pinned line's next, previous edit",
+        "b              go to where the line was born",
+        "y              copy the line as it is here",
+        "Y              copy the commit hash",
+        "o  c           open this version, the commit (in Neovim)",
+        "mouse          drag the timeline, click a line",
+        "q              quit",
+    ]
+    let w: u64 = 62
+    let h: u64 = lines.len() + 4
+    if g.cols < w + 2 || g.rows < h + 2 { return }
+    let box = terminal.rect((g.cols - w) / 2, (g.rows - h) / 2, w, h)
+    let panel: Option<u32> = .Some(mix(r.ground, FAINT, 0.18))
+    terminal.fill_rect(mut g, box, std.text.Char(0x20), style(INK, panel))
+    terminal.draw_box(mut g, box, .Rounded, style(IRIS, panel))
+    for i in 0..lines.len() {
+        let y: u64 = box.y.to_u64() + 2 + i
+        let x: u64 = box.x.to_u64() + 3
+        let _ = put(mut g, x, y, w - 6, lines[i], style(INK, panel))
+    }
+}
+
+pub fn draw(mut g: terminal.Grid, r: Reel) {
+    terminal.clear(mut g)
+    terminal.hide_cursor(mut g)
+    draw_code(mut g, r)
+    draw_ripple(mut g, r)
+    draw_head(mut g, r)
+    draw_rail(mut g, r)
+    if r.help { draw_help(mut g, r) }
+}
