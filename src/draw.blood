@@ -10,7 +10,7 @@ priv const GUTTER: u64 = 8
 priv const MAP: u64 = 3
 /// The list of keys, with its frame.
 priv const HELP_COLS: u64 = 62
-priv const HELP_ROWS: u64 = 20
+priv const HELP_ROWS: u64 = 21
 priv const GLITCH: str = "#%&*+=<>/?!$:~^"
 
 pub fn code_rows(rows: u64) -> u64 { if rows > TOP + BOTTOM + 1 { rows - TOP - BOTTOM } else { 1 } }
@@ -515,8 +515,10 @@ priv fn draw_foot(mut g: terminal.Grid, r: Reel, x0: u64, w: u64, y: u64) {
     }
     let msg: str = if r.now - r.note_at < 2.5 { r.note.clone() }
         else if r.pin != NONE && r.pos[r.pin.to_u64()] == NONE { "the pinned line does not exist here" }
-        else if r.pin != NONE && r.hosted { "n N  edits   b  birth   y  copy line   o  open this version   c  commit" }
-        else if r.pin != NONE { "n N  next, previous edit   b  birth   y  copy line   esc  let go" }
+        else if r.why && r.pin != NONE { "n N  this line's other edits   ${if r.hosted { "c  open this commit   " } else { "" }}w  close" }
+        else if r.why { "↑ ↓  other lines   ${if r.hosted { "c  open this commit   " } else { "" }}w  close" }
+        else if r.pin != NONE && r.hosted { "w  why   n N  edits   b  birth   y  copy line   o  open file   c  commit" }
+        else if r.pin != NONE { "w  why   n N  edits   b  birth   y  copy line   esc  let go" }
         else if w < 60 { "space play  ? keys" }
         else { "← →  step   space  play   enter  pin line   drag the timeline   ?  keys   q  quit" }
     let _ = put(mut g, x0, y, w, msg, style(mix(FAINT, INK, fade(r.now - r.note_at, 2.5) * 0.9), .None))
@@ -561,7 +563,7 @@ priv fn draw_ripple(mut g: terminal.Grid, r: Reel) {
 pub fn help_fits(cols: u64, rows: u64) -> bool { cols >= HELP_COLS + 2 && rows >= HELP_ROWS + 2 }
 
 priv fn draw_help(mut g: terminal.Grid, r: Reel) {
-    let lines: [str; 16] = [
+    let lines: [str; 17] = [
         "← →  h l       one version back, forward",
         "shift ← →  H L ten versions",
         "0  $           first, last version",
@@ -573,6 +575,7 @@ priv fn draw_help(mut g: terminal.Grid, r: Reel) {
         "enter          pin the line, or let it go",
         "n  N           pinned line's next, previous edit",
         "b              go to where the line was born",
+        "w              why the line reads like this: its commit's message",
         "y              copy the line as it is here",
         "Y              copy the commit hash",
         "o  c           open this version, the commit (in Neovim)",
@@ -600,5 +603,6 @@ pub fn draw(mut g: terminal.Grid, r: Reel) {
     draw_ripple(mut g, r)
     draw_head(mut g, r)
     draw_rail(mut g, r)
+    if r.why { draw_why(mut g, r) }
     if r.help { draw_help(mut g, r) }
 }

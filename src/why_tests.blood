@@ -1,0 +1,146 @@
+namespace flipbook
+
+priv fn body_of(s: str) -> str { std.text.join(read_body(std.bytes.of_str(s)), "|") }
+
+test "a message keeps its text and loses what tools add" {
+    assert body_of("\nWhy it is so.\n\n\n- one\n  more\n\nCo-Authored-By: A <a@b.c>\nSigned-off-by: B\n") == "Why it is so.||- one|  more"
+    assert body_of("* a\n* b\n\n---------\n\nCo-authored-by: X <x@y.z>\n") == "* a|* b"
+    assert body_of("Refs #12\r\n") == "Refs #12"
+    assert body_of("") == "" && body_of("\n\n") == ""
+}
+
+test "lines wrapped by hand are joined, and lists and short lines are not" {
+    let wrapped = "Linked portrait slides drew a focus ring on the heading link and another on\nthe whole tile. Only the caption is clickable.\nRefs #2976\n"
+    assert body_of(wrapped) == "Linked portrait slides drew a focus ring on the heading link and another on the whole tile. Only the caption is clickable.|Refs #2976"
+    let list = "- Mega panels open on mouse hover, like the simple lists. Touch, pen and\n  keyboard still use click.\n- The panel wipes down from the header, then its columns and footer bar\n2. no\n"
+    assert body_of(list) == "- Mega panels open on mouse hover, like the simple lists. Touch, pen and keyboard still use click.|- The panel wipes down from the header, then its columns and footer bar|2. no"
+    assert body_of("fix nav\nupdate readme\n") == "fix nav|update readme"
+}
+
+test "a message can't drive the terminal or grow without end" {
+    let s = body_of("a\u{1b}]52;c;AAAA\u{7}b\u{9b}31m\u{202e}c")
+    for c in s.chars() { assert c >= 0x20 && c != 0x7f && !(c >= 0x80 && c < 0xa0) && c != 0x202e }
+    let long = ""
+    for _ in 0..5000 { long.push("line\n") }
+    assert read_body(std.bytes.of_str(long)).len() == 200
+}
+
+test "only a full hash reaches git" {
+    let hex = "0123456789abcdef0123456789abcdef01234567"
+    assert is_hash(hex) && is_hash("${hex}0123456789abcdef01234567")
+    provide { std.sys.Host } { assert read_inside(".", "--output=owned", ["f"]).is_empty() }
+    for bad in ["", "abc1234", "--output=/tmp/flipbook-owned-by-a-message", "--output=/tmp/flipbook-owned-1234567", "${hex[0..39]}G", "${hex[0..39]}\n"] { assert !is_hash(bad) }
+}
+
+priv const BRANCHES: str = r#"echo a > 'f [x].ts'; echo a > other; save root
+git checkout -qb side
+echo b >> 'f [x].ts'; git add -A; git commit -qm 'fix: the bar' -m 'It ran edge to edge on a phone.' -m 'Co-Authored-By: B <b@c.d>'
+echo c >> other; git add -A; git commit -qm 'elsewhere' -m 'Not about this file.'
+git checkout -q main; echo z > third; save main
+git merge -q --no-ff side -m 'Merge pull request #7 from o/side' -m 'Bar fits on phones'
+echo c >> 'f [x].ts'; git add -A; git commit -qm 'plain' -m 'Its own reason.'"#
+
+/// What the box says about line `line` of `path` in the repository that `script` makes.
+priv fn told(script: str, path: str, line: u64) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { LoadError }
+{
+    let t = new_dir()?
+    let made = try {
+        fill(t.path(), script)?
+        let r = Reel.new(load("${t.path()}/$path")?, 0.0, 30)
+        r.open_line(line)
+        r.why = true
+        r.look_inside()
+        let out = ""
+        for s in reasons(r, 70) { out.push(s.text); out.push("|") }
+        out
+    }
+    t.close_quiet()
+    made?
+}
+
+test "a merge gives the reason of the commit inside it that touched the file" {
+    provide { std.sys.Host } {
+        let s = told(BRANCHES, "f [x].ts", 2)?
+        assert s.contains("|Bar fits on phones||fix: the bar|It ran edge to edge on a phone.|")
+        assert !s.contains("elsewhere") && !s.contains("Co-Authored")
+    }
+}
+
+test "a line is explained by the commit that wrote it, not by the version shown" {
+    provide { std.sys.Host } {
+        assert told(BRANCHES, "f [x].ts", 3)?.contains("|plain||Its own reason.|")
+        assert told(BRANCHES, "f [x].ts", 1)?.contains("|root|The commit says no more than its title.|")
+    }
+}
+
+test "a merge is looked into under the file's old name too" {
+    provide { std.sys.Host } {
+        let s = told(r#"mkdir a; for i in 1 2 3 4 5 6 7 8; do echo "line $i"; done > a/f; save root
+git checkout -qb side; echo new >> a/f; git add -A; git commit -qm 'before the move' -m 'Said under the old name.'
+git mv a/f g; git commit -qm moved
+git checkout -q main; echo z > z; save main
+git merge -q --no-ff side -m 'Merge it'"#, "g", 9)?
+        assert s.contains("|Merge it|") && s.contains("Said under the old name.")
+    }
+}
+
+/// A one-version film of `n` lines whose commit says `body`.
+priv fn long_film(n: u64, body: u64) -> Film {
+    let f = Film { name: "f.md", lives: [], raws: Map.new(), vers: [] }
+    let rows: Vec<u32> = []
+    for i in 0..n { f.lives.push(Life { text: "code $i.", root: i.to_u32(), born: 0, prev: NONE }); rows.push(i.to_u32()) }
+    f.roots = n.to_u32()
+    let said: Vec<str> = []
+    for i in 0..body { said.push("reason $i 日本 and enough words to wrap in a narrow window, twice over if it has to be") }
+    f.vers.push(Version { hash: "a", author: "Zoë", day: "2026-12-24", subject: "a title", body: said, path: "f.md", rows, adds: 0, dels: 0 })
+    f
+}
+
+priv fn row_text(g: terminal.Grid, y: u64) -> str {
+    let s = ""
+    for x in 0..g.cols { s.push(terminal.cell_text(g, x, y)) }
+    s
+}
+
+test "the box fits at any size and never covers its line" {
+    for cols in [40u64, 63, 80, 200] {
+        for rows in [19u64, 24, 40, 70] {
+            for body in [0u64, 1, 5, 90] {
+                for line in [1u64, 2, 9, 30, 59, 60] {
+                    let r = Reel.new(long_film(60, body), 0.0, code_rows(rows))
+                    r.open_line(line)
+                    r.why = true
+                    let g = terminal.new_grid(cols, rows)
+                    let _ = r.tick(9.0)
+                    draw(mut g, r)
+                    assert terminal.verify_invariants(g)
+                    let own: u64 = TOP + (line - 1) - r.cam.to.to_u64()
+                    assert row_text(g, own).contains("code ${line - 1}.")
+                    let all = ""
+                    for y in 0..rows { all.push(row_text(g, y)) }
+                    assert all.contains("a title") && all.contains("2026-12-24")
+                    assert all.contains("more lines") || body < 90
+                    assert row_text(g, rows - 1).contains("other lines") && row_text(g, 1).contains("a title")
+                }
+            }
+        }
+    }
+}
+
+test "keys open, keep and close the box" {
+    let r = Reel.new(sample_film(), 0.0, code_rows(30))
+    r.open_line(2)
+    r.toggle_pin()
+    let dragging = false
+    let ask: Ask = .Nothing
+    let steps: [(u32, bool, u64); 5] = [('w', true, 2), ('N', true, 0), ('n', true, 2), (terminal.KEY_ESCAPE, false, 2), ('w', true, 2)]
+    for s in steps {
+        let (code, open, at) = s
+        assert on_event(mut r, mut dragging, mut ask, 80, 30, .Key { code, mods: 0, kind: terminal.KEY_PRESS })
+        assert r.why == open && r.cur == at && r.pin != NONE
+    }
+    r.why = false
+    let _ = on_event(mut r, mut dragging, mut ask, 80, 18, .Key { code: 'w', mods: 0, kind: terminal.KEY_PRESS })
+    assert !r.why
+}

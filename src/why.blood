@@ -1,0 +1,199 @@
+/// Why a line reads as it does: the message of the commit that wrote it, in a box beside the line.
+namespace flipbook
+
+/// One commit's message, safe to draw.
+pub struct Note {
+    pub title: str
+    pub body: Vec<str>
+}
+
+/// Lines kept of one message, and commits looked up inside one merge.
+priv const MAX_BODY: u64 = 200
+priv const MAX_PARAGRAPH: u64 = 4000
+priv const MAX_NOTES: u64 = 20
+priv const MAX_REPLY: u64 = 1_048_576
+
+/// Lines tools add for other tools.
+priv fn is_trailer(line: str) -> bool {
+    let s: str = std.text.ascii_lower_str(line)
+    for mark in ["co-authored-by:", "signed-off-by:", "reviewed-by:", "change-id:", "🤖 generated with"] {
+        if s.starts_with(mark) { return true }
+    }
+    // GitHub puts a rule between a squashed branch's messages and its co-authors.
+    if s.len() < 3 { return false }
+    for b in std.bytes.of_str(s) { if b != '-' { return false } }
+    true
+}
+
+/// Messages are wrapped by hand near this column.
+priv const HAND_WRAP: u64 = 60
+
+/// Whether `s` begins an item of a list.
+priv fn is_item(s: str) -> bool {
+    if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("• ") { return true }
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) >= '0' && s.byte(n) <= '9' { n += 1 }
+    n > 0 && n + 1 < s.len() && (s.byte(n) == '.' || s.byte(n) == ')') && s.byte(n + 1) == ' '
+}
+
+/// Whether `next` only starts a new line because its first word had no room after `before`.
+priv fn runs_on(before: str, next: str) -> bool {
+    if before.is_empty() || is_item(next) { return false }
+    let word: u64 = std.bytes.find_byte(std.bytes.of_str(next), 0, next.len(), ' ')
+    before.len() + 1 + word > HAND_WRAP
+}
+
+/// A message's lines, without trailers, with at most one empty line in a row, and with the lines of
+/// a paragraph joined, so they can be wrapped to the box.
+pub fn read_body(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let gap = false
+    // The last line as it was written, before others were joined to it.
+    let last = ""
+    let p: u64 = 0
+    while p < raw.len() && out.len() < MAX_BODY {
+        let e: u64 = end_of_line(raw, p)
+        let line: str = std.text.trim_end(clean(raw[p..e], 4))
+        p = e + 1
+        if is_trailer(line.trim()) { continue }
+        if line.is_empty() { gap = !out.is_empty(); last = ""; continue }
+        if gap { out.push(""); gap = false }
+        let k: u64 = out.len()
+        if runs_on(last, line.trim()) && out[k - 1].len() < MAX_PARAGRAPH { out[k - 1].push(" ${line.trim()}") }
+        else { out.push(line.clone()) }
+        last = line
+    }
+    out
+}
+
+/// Whether `s` is a full commit hash. A forged message can put anything where a hash belongs, and
+/// git would read `--output=file` there as an option.
+pub fn is_hash(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for b in std.bytes.of_str(s) { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    true
+}
+
+/// The commits a merge brought in that touched the file, newest first. `paths` are its names after
+/// and before the merge. Nothing when git can't say.
+pub fn read_inside(dir: str, hash: str, paths: Vec<str>) -> Vec<Note> needs { std.sys.Process } {
+    if !is_hash(hash) { return [] }
+    let cmd = std.sys.command("git")
+    for a in ["-c", "log.showSignature=false", "-c", "core.fsmonitor=false", "log", "--no-merges", "--no-color",
+        "--max-count=$MAX_NOTES", "--format=%x00%x01%s%x00%b%x00", "$hash^1..$hash", "--"] { std.sys.arg(mut cmd, a) }
+    let named = false
+    for p in paths {
+        // The version's path is from the repository's root, which may not be where git runs.
+        if !p.is_empty() { std.sys.arg(mut cmd, ":(top,literal)$p"); named = true }
+    }
+    if !named { return [] }
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let got = std.sys.run_bytes(cmd, MAX_REPLY) catch { std.sys.IoError { .. } => return [] }
+    if !(got.status is .Code(0)) { return [] }
+    read_notes(got.stdout)
+}
+
+/// Reads `NUL SOH title NUL body NUL` records.
+priv fn read_notes(d: [u8]) -> Vec<Note> {
+    let out: Vec<Note> = []
+    let p: u64 = std.bytes.find_byte(d, 0, d.len(), 0)
+    while p + 1 < d.len() && d[p + 1] == 1 && out.len() < MAX_NOTES {
+        let z: u64 = std.bytes.find_byte(d, p + 1, d.len(), 0)
+        if z == d.len() { break }
+        let end: u64 = std.bytes.find_byte(d, z + 1, d.len(), 0)
+        out.push(Note { title: clean(d[p + 2..z], 1), body: read_body(d[z + 1..end]) })
+        p = std.bytes.find_byte(d, std.num.min(end + 1, d.len()), d.len(), 0)
+    }
+    out
+}
+
+/// The version whose commit wrote the cursor's line as it reads now.
+pub fn Reel.why_at(r: Reel) -> u64 {
+    if r.cursor >= r.lines() { return r.cur }
+    r.film.lives[r.film.vers[r.cur].rows[r.cursor].to_u64()].born.to_u64()
+}
+
+/// The version `c` and `Y` mean: the one the box is about while it is open.
+pub fn Reel.commit_at(r: Reel) -> u64 { if r.why { r.why_at() } else { r.cur } }
+
+/// Looks inside the merge the box is about, once.
+pub fn Reel.look_inside(mut r: Reel) needs { std.sys.Process } {
+    if !r.why { return }
+    let v: u64 = r.why_at()
+    if !r.film.vers[v].merge || r.film.vers[v].asked { return }
+    let paths: Vec<str> = [r.film.vers[v].path.clone()]
+    if v > 0 && r.film.vers[v - 1].path != paths[0] { paths.push(r.film.vers[v - 1].path.clone()) }
+    r.film.vers[v].inside = read_inside(r.film.dir, r.film.vers[v].hash, paths)
+    r.film.vers[v].asked = true
+}
+
+@derive(Copy)
+priv enum Tone { Head, Title, Text, Quiet }
+
+/// One row of the box.
+priv struct Said { text: str, tone: Tone }
+
+priv fn say_wrapped(mut out: Vec<Said>, s: str, w: u64, tone: Tone) {
+    let at: u64 = 0
+    while at <= s.len() {
+        let l = ui.tokens.next_wrapped_line(s, w, mut at)
+        let piece: str = s[l.start..l.end].clone()
+        out.push(Said { text: piece, tone })
+    }
+}
+
+/// Everything the box has to say, wrapped to `w` columns.
+priv fn reasons(r: Reel, w: u64) -> Vec<Said> {
+    let q: view Version = r.film.vers[r.why_at()]
+    let out: Vec<Said> = []
+    out.push(Said { text: "${q.hash[0..std.num.min(q.hash.len(), 7)]}  ${q.day}  ${q.author}", tone: .Head })
+    say_wrapped(mut out, q.subject, w, .Title)
+    let told: u64 = out.len()
+    if !q.body.is_empty() {
+        out.push(Said { text: "", tone: .Text })
+        for l in q.body { say_wrapped(mut out, l, w, .Text) }
+    }
+    for n in q.inside {
+        // A branch of one commit often shares its title with the pull request.
+        let same: bool = n.title == q.subject
+        if same && n.body.is_empty() { continue }
+        out.push(Said { text: "", tone: .Text })
+        if !same { say_wrapped(mut out, n.title, w, .Title) }
+        for l in n.body { say_wrapped(mut out, l, w, .Text) }
+    }
+    if out.len() == told { out.push(Said { text: "The commit says no more than its title.", tone: .Quiet }) }
+    out
+}
+
+/// Whether the box fits beside a line, wherever on screen the line is.
+pub fn why_fits(cols: u64, rows: u64) -> bool { cols >= 40 && code_rows(rows) >= 9 }
+
+priv fn draw_why(mut g: terminal.Grid, r: Reel) {
+    if !why_fits(g.cols, g.rows) { return }
+    let x: u64 = GUTTER - 2
+    let w: u64 = std.num.min<u64>(g.cols - x, 80)
+    let said: Vec<Said> = reasons(r, w - 4)
+    let line: u64 = std.f32.clamp(std.f32.round(r.cursor.to_f32() - r.cam.to), 0.0, (r.view - 1).to_f32()).to_u64()
+    // In a short window the reason matters more than the timeline. The keys under it stay.
+    let below: u64 = r.view - 1 - line + BOTTOM - 2
+    // Under the line when there is room, like an editor's hover, else on the larger side.
+    let under: bool = below >= said.len() + 2 || below >= line
+    let h: u64 = std.num.min(said.len() + 2, if under { below } else { line })
+    let y: u64 = TOP + if under { line + 1 } else { line - h }
+    let panel: Option<u32> = .Some(mix(r.ground, FAINT, 0.18))
+    let box = terminal.rect(x, y, w, h)
+    terminal.fill_rect(mut g, box, std.text.Char(0x20), style(INK, panel))
+    terminal.draw_box(mut g, box, .Rounded, style(IRIS, panel))
+    let shown: u64 = h - 2
+    for i in 0..shown {
+        if i + 1 == shown && said.len() > shown {
+            let more = "… ${said.len() - i} more lines${if r.hosted { "   c  opens the commit" } else { "" }}"
+            let _ = put(mut g, x + 2, y + 1 + i, w - 4, more, style(FAINT, panel))
+            break
+        }
+        let ink: u32 = match said[i].tone { .Head => FOAM, .Title => BRIGHT, .Text => INK, .Quiet => FAINT }
+        let look: terminal.Style = if said[i].tone is .Title { style_attr(ink, panel, terminal.ATTR_BOLD) } else { style(ink, panel) }
+        let _ = put(mut g, x + 2, y + 1 + i, w - 4, said[i].text, look)
+    }
+}

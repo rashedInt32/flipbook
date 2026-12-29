@@ -26,6 +26,12 @@ pub struct Version {
     /// The day the author committed it, as git writes it: `2026-12-24`.
     pub day: str
     pub subject: str
+    /// The rest of its message, line by line.
+    pub body: Vec<str> = []
+    pub merge: bool = false
+    /// The commits a merge brought in, once `asked`.
+    pub inside: Vec<Note> = []
+    pub asked: bool = false
     /// The file's path in this version, from the repository's root. Empty when git had to quote it.
     pub path: str
     /// The life shown on each line, top to bottom.
@@ -36,6 +42,8 @@ pub struct Version {
 
 pub struct Film {
     pub name: str
+    /// The folder git runs in.
+    pub dir: str = "."
     pub lives: Vec<Life>
     /// The exact text of lives whose drawn text differs, such as one with tabs.
     pub raws: Map<u32, str>
@@ -216,7 +224,7 @@ pub fn Film.text_of(f: Film, id: u32) -> str {
     if f.raws.get_view(id) is .Some(s) { s.to_owned() } else { f.lives[id.to_u64()].text.clone() }
 }
 
-/// Reads one `git log -p` record (`hash NUL author NUL day NUL subject NUL body NUL patch`).
+/// Reads one `git log -p` record (`hash parents NUL author NUL day NUL subject NUL body NUL patch`).
 /// A commit's message can hold any byte but NUL, so it can't end its own field.
 priv fn read_record(mut film: Film, rec: [u8]) {
     let f: Vec<u64> = []
@@ -229,13 +237,21 @@ priv fn read_record(mut film: Film, rec: [u8]) {
     }
     let head_end: u64 = f[4]
     let subject: str = clean(rec[f[2] + 1..f[3]], 1)
+    let body: [u8] = rec[f[3] + 1..head_end]
+    let told: u64 = 0
     if subject.starts_with("Merge pull request") {
         // GitHub puts the title people wrote on the body's first line.
-        let body: [u8] = rec[f[3] + 1..head_end]
-        let p: u64 = 0
-        while p < body.len() && (body[p] == '\n' || body[p] == '\r') { p += 1 }
-        if p < body.len() { subject = clean(body[p..end_of_line(body, p)], 1) }
+        while told < body.len() && (body[told] == '\n' || body[told] == '\r') { told += 1 }
+        if told < body.len() {
+            let e: u64 = end_of_line(body, told)
+            subject = clean(body[told..e], 1)
+            told = e
+        }
     }
+    let ids: [u8] = rec[0..f[0]]
+    let id_end: u64 = std.bytes.find_byte(ids, 0, ids.len(), ' ')
+    // A merge has a second parent.
+    let merge: bool = id_end < ids.len() && std.bytes.find_byte(ids, id_end + 1, ids.len(), ' ') < ids.len()
     let v: u32 = film.vers.len().to_u32()
     let old: Vec<u32> = if v > 0 { film.vers[(v - 1).to_u64()].rows.clone() } else { [] }
     let rows: Vec<u32> = Vec.with_capacity<u32>(old.len() + 16)
@@ -286,9 +302,9 @@ priv fn read_record(mut film: Film, rec: [u8]) {
     else if gone { n_del = old.len().to_u32() }
     else { rows = old }
     film.vers.push(Version {
-        hash: clean(rec[0..f[0]], 1), author: clean(rec[f[0] + 1..f[1]], 1),
+        hash: clean(ids[0..id_end], 1), author: clean(rec[f[0] + 1..f[1]], 1),
         day: clean(rec[f[1] + 1..f[2]], 1),
-        subject, path, rows, adds: n_add, dels: n_del,
+        subject, body: read_body(body[told..body.len()]), merge, path, rows, adds: n_add, dels: n_del,
     })
 }
 
@@ -328,7 +344,7 @@ priv fn read_log(dir: str, name: str, as_text: bool) -> std.sys.BytesOutput
         "-c", "diff.suppressBlankEmpty=false", "-c", "diff.relative=false", "-c", "log.diffMerges=first-parent", "-c", "log.showRoot=true",
         "log", "--follow", "--first-parent", "-m",
         "--no-ext-diff", "--no-textconv", "--no-color", "-M", "--unified=1000000", "--src-prefix=a/", "--dst-prefix=b/",
-        "--format=%x00%x01%H%x00%an%x00%as%x00%s%x00%b%x00", "-p"] { std.sys.arg(mut cmd, a) }
+        "--format=%x00%x01%H %P%x00%an%x00%as%x00%s%x00%b%x00", "-p"] { std.sys.arg(mut cmd, a) }
     if as_text { std.sys.arg(mut cmd, "--text") }
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, "./$name")
@@ -365,6 +381,7 @@ pub fn load(path: str) -> Film needs { std.sys.Process, std.sys.Fs } fails { Loa
         if film.lives.is_empty() { fail LoadError { why: "$name has no text to show (is it a binary file?)" } }
         // Text that was binary for a while: without that patch, every later version would be wrong.
         if film.binary && !as_text { as_text = true; continue }
+        if !dir.is_empty() { film.dir = dir }
         return film
     }
 }

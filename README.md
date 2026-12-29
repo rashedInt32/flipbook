@@ -7,7 +7,7 @@ or inside Neovim.
 
 New lines write themselves in green, deleted lines burn out red, and edits light up gold. Everything
 else slides to its new place. Pin a line and it holds still while the file moves around it, back to
-the commit where it was born.
+the commit where it was born. Press `w` to read why: the message of the commit that wrote the line.
 
 Early: v0.1. I use it on macOS (Apple silicon) with Neovim 0.13. I haven't tried it on Linux.
 
@@ -50,6 +50,7 @@ flipbook src/config.ts 120    # with the cursor on line 120
 | --- | --- |
 | `n` `N` | the pinned line's next, previous edit |
 | `b` | go to the commit where the line was born |
+| `w` | why the line reads like this: its commit's message, open while you step |
 | `y` `Y` | copy the line as it was, the commit hash |
 | `o` `c` | open this version, the whole commit (in Neovim) |
 | `←` `→` or `h` `l` | one version back, forward (`H` `L` for ten) |
@@ -79,6 +80,9 @@ it too if at least half the text survived, and anything else is a birth or a dea
 between versions, each line starts from where it is drawn now, so you can change direction mid-move.
 
 It draws nothing while nothing moves, so an idle view costs no measurable CPU.
+
+`w` reads only git, so it works offline. For a merge it shows the messages of the commits inside it that
+touched the file, since that is where the reason usually is. If nobody wrote a reason, it says so.
 
 ## Limits
 

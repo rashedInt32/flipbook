@@ -35,6 +35,8 @@ KEYS                                                           *flipbook-keys*
 
     n  N         the pinned line's next, previous edit
     b            the commit where the line was born
+    w            why the line reads like this: the message of the commit that
+                 wrote it, or of the commits inside a merge
     y  Y         copy the line as it was, the commit hash
     o            open the file at this version in a read-only split
     c            open the whole commit in a read-only split

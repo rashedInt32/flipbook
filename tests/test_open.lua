@@ -131,6 +131,37 @@ T["c shows what a merge brought in"] = function()
   eq(text:find("+\tlet total = 3;", 1, true) ~= nil, true)
 end
 
+T["w says why, and c opens the commit it is about"] = function()
+  sh([[
+    git checkout -qb side && printf 'zero\none\n\tlet total = 3;\nthree\n' > 'new name.ts'
+    git commit -qam 'fix: count the tax' -m 'Totals were short by one on refunds.'
+    git checkout -q main && echo x > other && git add -A && git commit -qm other
+    git merge -q --no-ff -m 'Totals add up' side
+    echo four >> 'new name.ts' && git commit -qam 'a later version'
+  ]])
+  child.cmd("edit!")
+  child.api.nvim_win_set_cursor(0, { 3, 0 })
+  child.lua("require('flipbook').open()")
+  screen_has("5 / 5")
+  child.type_keys("w")
+  screen_has("Totals add up")
+  screen_has("fix: count the tax")
+  screen_has("Totals were short by one on refunds.")
+  screen_has("5 / 5")
+  child.type_keys("N")
+  screen_has("4 / 5")
+  child.type_keys("N")
+  screen_has("second")
+  child.type_keys("n", "l")
+  screen_has("5 / 5")
+  child.type_keys("c")
+  closed()
+  wait_for("split", "vim.bo.filetype == 'git'")
+  local text = table.concat(child.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+  eq(text:find("Totals add up", 1, true) ~= nil, true)
+  eq(text:find("a later version", 1, true), nil)
+end
+
 T["c lands on this file, not on one whose path ends the same"] = function()
   sh("mkdir apps && echo 1 > apps/package.json && echo 1 > package.json && git add -A && git commit -qm both")
   child.cmd("edit " .. dir .. "/package.json")

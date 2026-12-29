@@ -28,7 +28,7 @@ test "a click on the code pins it, however short the window" {
 }
 
 test "the list of keys opens only where it fits" {
-    let sizes: [(u64, u64, bool); 4] = [(80, 24, true), (64, 22, true), (63, 40, false), (120, 21, false)]
+    let sizes: [(u64, u64, bool); 4] = [(80, 24, true), (64, 23, true), (63, 40, false), (120, 22, false)]
     for s in sizes {
         let (cols, rows, fits) = s
         let r = Reel.new(sample_film(), 0.0, code_rows(rows))

@@ -40,6 +40,7 @@ priv fn on_event(mut r: Reel, mut dragging: bool, mut ask: Ask, cols: u64, rows:
             if r.help { r.help = false; return code != 'q' }
             let far: u64 = if shift { 10 } else { 1 }
             if code == 'q' { return false }
+            else if code == terminal.KEY_ESCAPE && r.why { r.why = false }
             else if code == terminal.KEY_ESCAPE { if r.pin != NONE { r.unpin() } else { return false } }
             else if code == terminal.KEY_LEFT || code == 'h' { r.playing = false; r.go(r.cur - std.num.min(far, r.cur)) }
             else if code == terminal.KEY_RIGHT || code == 'l' { r.playing = false; r.go(r.cur + far) }
@@ -59,6 +60,9 @@ priv fn on_event(mut r: Reel, mut dragging: bool, mut ask: Ask, cols: u64, rows:
             else if code == 'n' { r.playing = false; r.pin_step(1) }
             else if code == 'N' { r.playing = false; r.pin_step(-1) }
             else if code == 'b' { r.playing = false; r.birth() }
+            else if code == 'w' {
+                if why_fits(cols, rows) { r.why = !r.why } else { r.say("the reason needs a bigger window") }
+            }
             else if code == 'y' && r.lines() > 0 {
                 ask = .CopyLine
                 r.say("copied line ${r.cursor + 1} as it was on ${r.film.vers[r.cur].day}")
@@ -161,7 +165,7 @@ pub fn read_args(a: Vec<str>) -> Opts fails { BadUsage } {
 
 /// Runs until the user quits. Draws at most 60 frames a second, and none while nothing moves.
 priv fn show(move film: Film, opts: Opts) -> i32
-    needs { std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+    needs { std.sys.Env, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
 {
     let h = terminal.Host.open()
     if !h.is_tty() { let _ = h.close(); return -1 }
@@ -182,6 +186,7 @@ priv fn show(move film: Film, opts: Opts) -> i32
     let live = true
     let buf: [u8; 4096] = [0; 4096]
     while live {
+        r.look_inside()
         let now: u64 = std.perf.now_ns()
         let frame: u64 = if r.hosted && r.playing { HOSTED_NS } else { FRAME_NS }
         if dirty && now >= last + frame {
@@ -210,6 +215,7 @@ priv fn show(move film: Film, opts: Opts) -> i32
             if ev is .Resize { .. } {
                 r.resize(code_rows(u.rows.to_u64()))
                 r.help = r.help && help_fits(u.cols.to_u64(), u.rows.to_u64())
+                r.why = r.why && why_fits(u.cols.to_u64(), u.rows.to_u64())
             }
             // The host knows the real background; its own terminal may not.
             if opts.ground is .Some(_) && ev is .Background { .. } { continue }
@@ -218,7 +224,7 @@ priv fn show(move film: Film, opts: Opts) -> i32
             // Before the next key, which may move to another line or version.
             let copy: str = match ask {
                 .CopyLine => "${r.film.text_of(r.film.vers[r.cur].rows[r.cursor])}\n",
-                .CopyHash => r.film.vers[r.cur].hash.clone(),
+                .CopyHash => r.film.vers[r.commit_at()].hash.clone(),
                 _ => "",
             }
             if !copy.is_empty() {
@@ -232,7 +238,7 @@ priv fn show(move film: Film, opts: Opts) -> i32
     if ask is .Open | .Commit {
         // A private sequence the editor's terminal hands to the plugin. File text can't forge it,
         // since `clean` lets no escape character through.
-        let q: view Version = r.film.vers[r.cur]
+        let q: view Version = r.film.vers[if ask is .Open { r.cur } else { r.commit_at() }]
         let verb: str = if ask is .Open { "open" } else { "commit" }
         let _ = h.write(std.bytes.of_str("\u{1b}]7717;$verb;${q.hash};${r.cursor + 1};${q.path}\u{1b}\\"))
     }

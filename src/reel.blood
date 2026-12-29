@@ -108,6 +108,8 @@ pub struct Reel {
     /// Rows of code on screen.
     pub view: u64 = 20
     pub help: bool = false
+    /// The box that says why the cursor's line reads as it does.
+    pub why: bool = false
     /// Runs inside an editor that can open what `o` and `c` ask for.
     pub hosted: bool = false
     pub note: str = ""
