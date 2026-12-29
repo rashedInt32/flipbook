@@ -1,9 +1,13 @@
 # make test FILE=tests/test_open.lua runs one Neovim test file.
-.PHONY: fetch build test test-blood test-nvim lint fmt
+.PHONY: get fetch build test test-blood test-nvim lint fmt
 
 # package.blood pins the Blood version. This lets blood download it without asking, since a plugin
 # manager has no terminal to ask in.
 export BLOOD_TOOLCHAIN_AUTO ?= 1
+
+# Downloads the released program. Only where there is none does it build one, which needs Blood.
+get:
+	@sh tools/get.sh || { [ $$? -eq 3 ] && $(MAKE) build; }
 
 # Blood does not download packages during a build.
 fetch:

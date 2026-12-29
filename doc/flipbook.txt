@@ -16,8 +16,8 @@ setup() is optional.                                        *flipbook.setup()*
       bin = nil, -- the program: a path, or a name on $PATH
     })
 <
-Without `bin`, the program built in the plugin's folder runs, or else
-`flipbook` from $PATH.
+Without `bin`, the program in the plugin's folder runs, or else `flipbook`
+from $PATH. `make get` in the plugin's folder downloads or builds it.
 
 ==============================================================================
 USE                                                             *flipbook-use*

@@ -13,9 +13,13 @@ Early: v0.1. I use it on macOS (Apple silicon) with Neovim 0.13. I haven't tried
 
 ## Install
 
-It is written in [Blood](https://github.com/anomalyco/blood), so you need Blood, Clang 16+ and git
-to build it. The Blood version is pinned to 0.0.25. If yours is different, `make build` downloads
-that one and leaves your default alone.
+On a Mac with Apple silicon and macOS 15 or newer, `make get` downloads the ready-made program (under
+1 MB) and checks it against the checksum in this repository. You only need git and make, which come with
+Apple's command line tools.
+
+Anywhere else, `make get` builds it. It is written in [Blood](https://github.com/anomalyco/blood), so that
+needs Blood and Clang 16+. The Blood version is pinned to 0.0.25. If yours is different, the build
+downloads that one and leaves your default alone. `make build` always builds it yourself.
 
 ### Neovim
 
@@ -24,7 +28,7 @@ With lazy.nvim:
 ```lua
 {
   "rashedInt32/flipbook",
-  build = "make build",
+  build = "make get",
   cmd = "Flipbook",
   keys = {
     { "<leader>gv", function() require("flipbook").open() end, desc = "Flipbook: this line's history" },
@@ -39,7 +43,8 @@ fine: the line is traced back to its committed version first. See `:help flipboo
 ### Terminal
 
 ```sh
-make build                    # writes bin/flipbook
+git clone https://github.com/rashedInt32/flipbook && cd flipbook
+make get                      # writes bin/flipbook, which you can copy to your $PATH
 flipbook src/config.ts        # open a file
 flipbook src/config.ts 120    # with the cursor on line 120
 ```

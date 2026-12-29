@@ -6,3 +6,4 @@
 - Text from git is untrusted. It reaches the screen only through `clean`.
 - An idle view must draw nothing. `Reel.busy` decides.
 - `blood guide list` shows the language docs.
+- `make get` downloads the release named by `version` in `package.blood`, checked against `tools/checksums.txt`. After a change in `src/`, raise the version, build from a clean clone, add the archive's checksum, and publish the archive in the same release. Builds are repeatable, so two clean ones must match.

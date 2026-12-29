@@ -204,7 +204,7 @@ end
 function M.open()
   local bin = find_bin()
   if not bin then
-    return warn("program not found. Run `make build` in the plugin's folder, or set `bin` in setup().")
+    return warn("program not found. Run `make get` in the plugin's folder, or set `bin` in setup().")
   end
   local buf = vim.api.nvim_get_current_buf()
   local lnum = vim.api.nvim_win_get_cursor(0)[1]
