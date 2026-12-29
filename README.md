@@ -3,7 +3,7 @@
 "Why is this line like this?" Watch one file change through its whole git history, in the terminal
 or inside Neovim.
 
-![flipbook playing a file's history](media/demo.gif)
+https://github.com/user-attachments/assets/456f57d5-c91d-48b1-bb40-e5de07fb2341
 
 New lines write themselves in green, deleted lines burn out red, and edits light up gold. Everything
 else slides to its new place. Pin a line and it holds still while the file moves around it, back to
