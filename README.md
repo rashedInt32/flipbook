@@ -13,8 +13,9 @@ Early: v0.1. I use it on macOS (Apple silicon) with Neovim 0.13. I haven't tried
 
 ## Install
 
-It is written in [Blood](https://github.com/anomalyco/blood), so you need Blood 0.0.19, Clang 16+ and
-git to build it.
+It is written in [Blood](https://github.com/anomalyco/blood), so you need Blood, Clang 16+ and git
+to build it. The Blood version is pinned to 0.0.25. If yours is different, `make build` downloads
+that one and leaves your default alone.
 
 ### Neovim
 

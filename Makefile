@@ -1,13 +1,21 @@
 # make test FILE=tests/test_open.lua runs one Neovim test file.
-.PHONY: build test test-blood test-nvim lint fmt
+.PHONY: fetch build test test-blood test-nvim lint fmt
 
-build:
+# package.blood pins the Blood version. This lets blood download it without asking, since a plugin
+# manager has no terminal to ask in.
+export BLOOD_TOOLCHAIN_AUTO ?= 1
+
+# Blood does not download packages during a build.
+fetch:
+	blood pkg fetch
+
+build: fetch
 	mkdir -p bin
 	blood build flipbook.main -o bin/flipbook
 
 test: test-blood test-nvim
 
-test-blood:
+test-blood: fetch
 	blood test
 
 deps/mini.nvim:
@@ -22,7 +30,7 @@ else
 	nvim --headless --noplugin -u tests/minimal_init.lua -c "lua MiniTest.run()"
 endif
 
-lint:
+lint: fetch
 	blood lint
 	stylua --check lua plugin tests
 	luacheck lua plugin tests
