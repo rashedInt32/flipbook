@@ -28,7 +28,7 @@ pub fn wild_film(n: u64) -> Film {
         // Some versions are empty, as a deleted file is.
         if v % 17 == 11 { next.clear() }
         rows = next
-        f.vers.push(Version { hash: "abc$v", author: "Zoë", at: v.to_i64() * 86400, subject: "change $v — ünïcode", path: "f", rows: rows.clone(), adds: 2, dels: 1 })
+        f.vers.push(Version { hash: "abc$v", author: "Zoë", day: "2026-12-24", subject: "change $v — ünïcode", path: "f", rows: rows.clone(), adds: 2, dels: 1 })
     }
     f
 }
@@ -134,7 +134,7 @@ priv fn far_film() -> Film {
         rows.push(i.to_u32())
     }
     f.roots = 201
-    f.vers.push(Version { hash: "a", author: "a", at: 0, subject: "a", path: "f", rows: rows.clone(), adds: 200, dels: 0 })
+    f.vers.push(Version { hash: "a", author: "a", day: "2026-12-24", subject: "a", path: "f", rows: rows.clone(), adds: 200, dels: 0 })
     f.lives.push(Life { text: "line ten", root: 10, born: 1, prev: 10 })
     f.lives.push(Life { text: "new line", root: 200, born: 1, prev: NONE })
     let next: Vec<u32> = []
@@ -143,7 +143,7 @@ priv fn far_film() -> Film {
         if i == 150 { next.push(201) }
         next.push(if i == 10 { 200 } else { rows[i] })
     }
-    f.vers.push(Version { hash: "b", author: "b", at: 9, subject: "b", path: "f", rows: next, adds: 2, dels: 4 })
+    f.vers.push(Version { hash: "b", author: "b", day: "2026-12-24", subject: "b", path: "f", rows: next, adds: 2, dels: 4 })
     f
 }
 
@@ -318,4 +318,18 @@ test "the cursor comes back to the pinned line after versions without it" {
     r.move_cursor(-60)
     r.birth()
     assert r.cur == 1 && r.cursor == 147
+}
+
+test "a shorter window keeps the pinned line in view and under the cursor" {
+    for rows in 4..40 {
+        let r = Reel.new(far_film(), 0.0, 40)
+        r.open_line(150)
+        r.toggle_pin()
+        let line: u64 = r.cursor
+        for view in [rows, 40, 1, rows] {
+            r.resize(view)
+            assert r.cursor == line
+            assert r.cam.to <= line.to_f32() && line.to_f32() < r.cam.to + view.to_f32()
+        }
+    }
 }

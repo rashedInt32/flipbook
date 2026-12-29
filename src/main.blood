@@ -61,7 +61,7 @@ priv fn on_event(mut r: Reel, mut dragging: bool, mut ask: Ask, cols: u64, rows:
             else if code == 'b' { r.playing = false; r.birth() }
             else if code == 'y' && r.lines() > 0 {
                 ask = .CopyLine
-                r.say("copied line ${r.cursor + 1} as it was on ${day(r.film.vers[r.cur].at)}")
+                r.say("copied line ${r.cursor + 1} as it was on ${r.film.vers[r.cur].day}")
             }
             else if code == 'Y' { ask = .CopyHash; r.say("copied the commit hash") }
             else if code == 'o' || code == 'c' {
@@ -70,13 +70,15 @@ priv fn on_event(mut r: Reel, mut dragging: bool, mut ask: Ask, cols: u64, rows:
                 else if r.film.vers[r.cur].path.is_empty() || r.lines() == 0 { r.say("there is no file to open in this version") }
                 else { ask = .Open; return false }
             }
-            else if code == '?' { r.help = true }
+            else if code == '?' {
+                if help_fits(cols, rows) { r.help = true } else { r.say("the list of keys needs a bigger window") }
+            }
         },
         .Mouse { kind, button, col, row, .. } => {
             let x: u64 = col.to_u64()
             let y: u64 = row.to_u64()
             let (x0, w) = rail(cols)
-            let on_rail: bool = y + BOTTOM >= rows && y + 1 < rows
+            let on_rail: bool = rows > TOP + BOTTOM && y + BOTTOM >= rows && y + 1 < rows
             if kind == terminal.MOUSE_RELEASE { dragging = false }
             if kind == terminal.MOUSE_PRESS && button == 0 {
                 if on_rail { dragging = true; r.playing = false; r.go(version_at(r, cols, x)) }
@@ -205,20 +207,26 @@ priv fn show(move film: Film, opts: Opts) -> i32
             let ev = u.read_event(buf[0..got.to_u64()])
             if ev is .None { break }
             if !dirty { r.now = secs(std.perf.now_ns(), zero) }
-            if ev is .Resize { .. } { r.view = code_rows(u.rows.to_u64()); r.look_at(r.cam.to); r.clamp_cursor() }
+            if ev is .Resize { .. } {
+                r.resize(code_rows(u.rows.to_u64()))
+                r.help = r.help && help_fits(u.cols.to_u64(), u.rows.to_u64())
+            }
             // The host knows the real background; its own terminal may not.
             if opts.ground is .Some(_) && ev is .Background { .. } { continue }
             if !on_event(mut r, mut dragging, mut ask, u.cols.to_u64(), u.rows.to_u64(), ev) { live = false; break }
             dirty = true
-        }
-        let copy: str = match ask {
-            .CopyLine => "${r.film.text_of(r.film.vers[r.cur].rows[r.cursor])}\n",
-            .CopyHash => r.film.vers[r.cur].hash.clone(),
-            _ => "",
-        }
-        if !copy.is_empty() {
-            ask = .Nothing
-            if !h.write(std.bytes.of_str(terminal.clip_seq_for(copy, u.caps.mux))) { break }
+            // Before the next key, which may move to another line or version.
+            let copy: str = match ask {
+                .CopyLine => "${r.film.text_of(r.film.vers[r.cur].rows[r.cursor])}\n",
+                .CopyHash => r.film.vers[r.cur].hash.clone(),
+                _ => "",
+            }
+            if !copy.is_empty() {
+                ask = .Nothing
+                // Inside an editor the editor reads this, not the tmux it may be running in.
+                let mux: terminal.Mux = if r.hosted { .None } else { u.caps.mux }
+                if !h.write(std.bytes.of_str(terminal.clip_seq_for(copy, mux))) { live = false; break }
+            }
         }
     }
     if ask is .Open | .Commit {

@@ -22,7 +22,8 @@ end
 local function find_bin()
   local names = { M.config.bin or false, root .. "/bin/flipbook", "flipbook" }
   for _, name in ipairs(names) do
-    local path = name and vim.fn.exepath(vim.fn.expand(name)) or ""
+    -- `true`: 'wildignore' has no say in where the program is.
+    local path = name and vim.fn.exepath(vim.fn.expand(name, true)) or ""
     if path ~= "" then
       return path
     end
@@ -79,9 +80,6 @@ local function show(text, name, filetype)
   local buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_win_set_buf(0, buf)
   local lines = vim.split(text:gsub("\r\n", "\n"):gsub("\n$", "") .. "", "\n")
-  for i, l in ipairs(lines) do
-    lines[i] = l:gsub("%z", "\n")
-  end
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].swapfile = false
@@ -97,7 +95,7 @@ end
 
 --- Carries out a request: the file, or the whole commit, at that version.
 local function carry_out(req, file)
-  local top, err = git.run(vim.fs.dirname(file), { "rev-parse", "--show-toplevel" })
+  local top, err = git.run(git.place(file), { "rev-parse", "--show-toplevel" })
   if not top then
     return warn(err)
   end
@@ -113,12 +111,15 @@ local function carry_out(req, file)
     vim.b[buf].flipbook = { file = file, hash = req.hash }
     vim.api.nvim_win_set_cursor(0, { math.min(req.line, vim.api.nvim_buf_line_count(buf)), 0 })
   else
-    local text, why = git.run(top, { "show", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "-p", req.hash })
+    -- A merge shows what it brought in, as flipbook's own steps do.
+    local args = { "show", "--no-ext-diff", "--no-textconv", "--no-color", "--diff-merges=first-parent" }
+    vim.list_extend(args, { "--src-prefix=a/", "--dst-prefix=b/", "--stat", "-p", req.hash })
+    local text, why = git.run(top, args)
     if not text then
       return warn(why)
     end
     show(text, "git://" .. short, "git")
-    vim.fn.search("\\V\\^diff --git \\.\\*" .. vim.fn.escape(req.path, "\\"), "cW")
+    vim.fn.search("\\V\\^diff --git \\.\\* b/" .. vim.fn.escape(req.path, "\\") .. "\\$", "cW")
   end
   vim.cmd("normal! zz")
 end
@@ -139,6 +140,7 @@ local function run(cmd, file)
   vim.wo[win].winhighlight = "NormalFloat:Normal"
   local group = vim.api.nvim_create_augroup("flipbook_" .. buf, {})
   local req
+  local shut = false
   vim.api.nvim_create_autocmd("TermRequest", {
     group = group,
     buffer = buf,
@@ -163,18 +165,20 @@ local function run(cmd, file)
     if vim.api.nvim_buf_is_valid(buf) then
       vim.api.nvim_buf_delete(buf, { force = true })
     end
-    if vim.api.nvim_win_is_valid(back) then
-      vim.api.nvim_set_current_win(back)
+    if not shut then
+      if vim.api.nvim_win_is_valid(back) then
+        vim.api.nvim_set_current_win(back)
+      end
+      vim.cmd.stopinsert()
     end
-    vim.cmd.stopinsert()
     if req then
       carry_out(req, file)
-    elseif code ~= 0 then
+    elseif code ~= 0 and not shut then
       local text = vim.trim(table.concat(said, " ")):gsub("%s*%[Process exited.*", ""):gsub("^flipbook: ", "")
       warn(text ~= "" and text or "stopped with code " .. code)
     end
   end
-  vim.fn.jobstart(cmd, {
+  local job = vim.fn.jobstart(cmd, {
     term = true,
     env = { COLORTERM = "truecolor" },
     on_exit = function(_, code)
@@ -182,6 +186,15 @@ local function run(cmd, file)
       vim.defer_fn(function()
         done(code)
       end, 20)
+    end,
+  })
+  -- Closed with `:q` and not from inside: the program has nowhere left to draw.
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = group,
+    pattern = tostring(win),
+    callback = function()
+      shut = true
+      vim.fn.jobstop(job)
     end,
   })
   vim.cmd.startinsert()

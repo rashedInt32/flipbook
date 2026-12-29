@@ -30,6 +30,33 @@ T["a new line is not committed"] = function()
   eq(map("a\nb\n", "new\na\nb\n", 1), { 1, false })
 end
 
+T["a line added under an edited one is not committed"] = function()
+  eq(map("a\nb\nc\n", "a\nB\nnew\nc\n", 3), { 2, false })
+end
+
+T["lines in an uneven block are paired by their text"] = function()
+  local old = { "const a = 1;", "const b = 2;", "end();" }
+  local buf = vim.api.nvim_create_buf(false, true)
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  vim.fn.writefile(old, dir .. "/f.ts")
+  local script = "git init -q . && git add -A && git -c user.name=T -c user.email=t@example.com "
+    .. "-c commit.gpgsign=false commit -qm one"
+  local res = vim.system({ "bash", "-ec", script }, { cwd = dir, text = true }):wait()
+  assert(res.code == 0, res.stderr)
+  local function from(lines, lnum)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    local line, committed = git.committed_line(buf, dir .. "/f.ts", lnum)
+    return { line, committed }
+  end
+  local grown = { "const z = 0;", "const a = 10;", "const b = 20;", "end();" }
+  eq(from(grown, 1)[2], false)
+  eq(from(grown, 2), { 1, true })
+  eq(from(grown, 3), { 2, true })
+  eq(from({ "const a = 10;", "const brandnew = 5;", "const b = 2;", "end();" }, 2)[2], false)
+  eq(from({ "const b = 20;", "end();" }, 1), { 2, true })
+end
+
 T["every surviving line maps to the same text"] = function()
   math.randomseed(7)
   for _ = 1, 200 do

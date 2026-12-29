@@ -1,7 +1,7 @@
 namespace flipbook
 
 test "any jump draws at any size, with every effect running" {
-    let sizes: [(u64, u64); 8] = [(1, 1), (7, 3), (20, 11), (24, 12), (40, 14), (80, 24), (150, 46), (300, 90)]
+    let sizes: [(u64, u64); 10] = [(1, 1), (7, 3), (80, 1), (80, 3), (20, 11), (24, 12), (40, 14), (80, 24), (150, 46), (300, 90)]
     for s in sizes {
         let (cols, rows) = s
         let r = Reel.new(wild_film(60), 0.0, code_rows(rows))
@@ -32,4 +32,44 @@ test "every column of the timeline maps to a version, ends included" {
         assert version_at(r, cols, x0) == 0
         if w > 1 { assert version_at(r, cols, x0 + w - 1) == 59 }
     }
+}
+
+/// A film of one version with these lines.
+priv fn still_film(lines: [str]) -> Film {
+    let f = Film { name: "f.md", lives: [], raws: Map.new(), vers: [] }
+    let rows: Vec<u32> = []
+    for i in 0..lines.len() {
+        f.lives.push(Life { text: lines[i].clone(), root: i.to_u32(), born: 0, prev: NONE })
+        rows.push(i.to_u32())
+    }
+    f.roots = lines.len().to_u32()
+    f.vers.push(Version { hash: "a", author: "a", day: "2026-12-24", subject: "a", path: "f.md", rows, adds: 0, dels: 0 })
+    f
+}
+
+test "accents and vowel signs are drawn with their letter" {
+    let lines: [str; 4] = ["বন্ধু", "हिन्दु", "ที่นี่", "cafe\u{301}"]
+    let r = Reel.new(still_film(lines), 0.0, code_rows(24))
+    let g = terminal.new_grid(80, 24)
+    let _ = r.tick(9.0)
+    draw(mut g, r)
+    for i in 0..lines.len() {
+        let seen = ""
+        for x in 8..77 { seen.push(terminal.cell_text(g, x, TOP + i)) }
+        assert seen.trim() == lines[i]
+    }
+}
+
+test "a removed line burns out with its vowel signs on" {
+    let lines: [str; 1] = ["কু কু কু কু কু কু কু কু"]
+    let r = Reel.new(still_film(lines), 0.0, 10)
+    let g = terminal.new_grid(80, 24)
+    draw_ghost(mut g, r, 0, 0.0, 5, 0, 70)
+    let whole_ones: u64 = 0
+    for x in 0..70 {
+        let seen = terminal.cell_text(g, x, 5)
+        assert seen != "ক"
+        if seen == "কু" { whole_ones += 1 }
+    }
+    assert whole_ones > 0
 }

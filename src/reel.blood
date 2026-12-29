@@ -509,6 +509,15 @@ priv fn Reel.follow(mut r: Reel, spots: Vec<Spot>) {
     }
 }
 
+/// Fits the view to a new window height. The cursor's line, the pinned one after a step, stays in
+/// view: `y` and `o` act on it.
+pub fn Reel.resize(mut r: Reel, view: u64) {
+    r.view = view
+    r.look_at(r.cam.to)
+    if r.cursor.to_f32() >= r.cam.to + view.to_f32() { r.reveal(r.cursor) }
+    r.clamp_cursor()
+}
+
 /// Keeps the cursor on a line that exists and is on screen.
 pub fn Reel.clamp_cursor(mut r: Reel) {
     let n: u64 = r.lines()

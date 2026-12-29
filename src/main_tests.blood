@@ -11,3 +11,35 @@ test "options are read, and bad ones are named" {
         assert !why.is_empty()
     }
 }
+
+priv fn click(mut r: Reel, cols: u64, rows: u64, col: u32, row: u32) {
+    let dragging = false
+    let ask: Ask = .Nothing
+    let _ = on_event(mut r, mut dragging, mut ask, cols, rows, .Mouse { kind: terminal.MOUSE_PRESS, button: 0, col, row, mods: 0 })
+}
+
+test "a click on the code pins it, however short the window" {
+    for rows in 4..30 {
+        let r = Reel.new(sample_film(), 0.0, code_rows(rows))
+        r.go(2)
+        click(mut r, 80, rows, 40, TOP.to_u32())
+        assert r.cur == 2 && r.pin != NONE
+    }
+}
+
+test "the list of keys opens only where it fits" {
+    let sizes: [(u64, u64, bool); 4] = [(80, 24, true), (64, 22, true), (63, 40, false), (120, 21, false)]
+    for s in sizes {
+        let (cols, rows, fits) = s
+        let r = Reel.new(sample_film(), 0.0, code_rows(rows))
+        r.go(2)
+        let dragging = false
+        let ask: Ask = .Nothing
+        let keys: [u32; 2] = ['?', 'h']
+        for code in keys {
+            let _ = on_event(mut r, mut dragging, mut ask, cols, rows, .Key { code, mods: 0, kind: terminal.KEY_PRESS })
+        }
+        // Over the list, the next key only closes it.
+        assert r.cur == (if fits { 2 } else { 1 }) && !r.help
+    }
+}

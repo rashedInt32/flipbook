@@ -23,7 +23,8 @@ pub struct Life {
 pub struct Version {
     pub hash: str
     pub author: str
-    pub at: i64
+    /// The day the author committed it, as git writes it: `2026-12-24`.
+    pub day: str
     pub subject: str
     /// The file's path in this version, from the repository's root. Empty when git had to quote it.
     pub path: str
@@ -36,13 +37,15 @@ pub struct Version {
 pub struct Film {
     pub name: str
     pub lives: Vec<Life>
-    /// The exact text of lives whose drawn text differs: tabs, and lines too long to draw.
+    /// The exact text of lives whose drawn text differs, such as one with tabs.
     pub raws: Map<u32, str>
     /// Oldest first.
     pub vers: Vec<Version>
     pub roots: u32 = 0
     /// The log hit `MAX_LOG`, so the oldest versions are missing.
     pub cut: bool = false
+    /// Git called a version binary, so its patch has no text.
+    pub binary: bool = false
 }
 
 pub struct LoadError { pub why: str }
@@ -80,25 +83,69 @@ priv fn unsafe_scalar(c: u32) -> bool {
         || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff || c == 0x061c
 }
 
-/// Bytes `a` and `b` share at the start and at the end, never overlapping.
+/// Whether `b` is inside a UTF-8 character rather than at its start.
+priv fn inner(b: u8) -> bool { (b & 0xc0) == 0x80 }
+
+/// Bytes `a` and `b` share at the start and at the end, never overlapping and in whole characters.
 pub fn shared_ends(a: [u8], b: [u8]) -> (u64, u64) {
     let m: u64 = std.num.min(a.len(), b.len())
     let p: u64 = 0
     while p < m && a[p] == b[p] { p += 1 }
+    while p > 0 && p < a.len() && inner(a[p]) { p -= 1 }
     let q: u64 = 0
     while q < m - p && a[a.len() - 1 - q] == b[b.len() - 1 - q] { q += 1 }
+    while q > 0 && inner(a[a.len() - q]) { q -= 1 }
     (p, q)
 }
 
-/// How much of the longer line the two share, 0 to 100, ignoring indentation.
-priv fn likeness(a: str, b: str) -> u64 {
+/// The length of the longest run of bytes in both `a` and `b`, or 0 when it is under `need`.
+priv fn shared_run(a: [u8], b: [u8], need: u64) -> u64 {
+    let best: u64 = 0
+    // A run that long covers one of these places in `a`, so no other place has to be tried.
+    let i: u64 = need - 1
+    while i < a.len() {
+        for j in 0..b.len() {
+            if a[i] != b[j] { continue }
+            let back: u64 = 0
+            while back < i && back < j && a[i - back - 1] == b[j - back - 1] { back += 1 }
+            let on: u64 = 1
+            while i + on < a.len() && j + on < b.len() && a[i + on] == b[j + on] { on += 1 }
+            if back + on >= need { best = std.num.max(best, back + on) }
+        }
+        i += need
+    }
+    best
+}
+
+/// How much of the longer line the two share, 0 to 100, ignoring indentation: the text at both
+/// ends, or with `inside`, also the longest run between them when the ends are under half.
+priv fn likeness(a: str, b: str, inside: bool) -> u64 {
     let x = a.trim()
     let y = b.trim()
     let long: u64 = std.num.max(x.len(), y.len())
     let short: u64 = std.num.min(x.len(), y.len())
     if long == 0 || short < 3 { return if x == y { 100 } else { 0 } }
-    let (p, q) = shared_ends(std.bytes.of_str(x), std.bytes.of_str(y))
-    (p + q) * 100 / long
+    let xs: [u8] = std.bytes.of_str(x)
+    let ys: [u8] = std.bytes.of_str(y)
+    let (p, q) = shared_ends(xs, ys)
+    let same: u64 = p + q
+    if inside && same * 2 < long {
+        // Shorter runs, such as a keyword, say nothing about where a line came from.
+        let need: u64 = std.num.max<u64>((long + 1) / 2 - same, 4)
+        same += shared_run(xs[p..xs.len() - q], ys[p..ys.len() - q], need)
+    }
+    same * 100 / long
+}
+
+/// The removed line in `from..to` that `add` is most like, if they share at least half their text.
+priv fn origin(film: Film, dels: Vec<u32>, from: u64, to: u64, add: str, inside: bool) -> Option<u64> {
+    let best: u64 = 49
+    let at: Option<u64> = .None
+    for j in from..std.num.min(to, from + PAIR_WINDOW) {
+        let s: u64 = likeness(film.lives[dels[j].to_u64()].text, add, inside)
+        if s > best { best = s; at = .Some(j) }
+    }
+    at
 }
 
 priv fn end_of_line(d: [u8], from: u64) -> u64 {
@@ -107,40 +154,52 @@ priv fn end_of_line(d: [u8], from: u64) -> u64 {
 
 /// Links a block's added lines to the removed lines they came from, in order, and appends them.
 priv fn settle(mut film: Film, dels: Vec<u32>, mut adds: Vec<str>, mut exact: Vec<str>, v: u32, mut rows: Vec<u32>) {
+    let n: u64 = adds.len()
+    let links: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n)
     let from: u64 = 0
-    let nth: u64 = 0
-    for add in mut adds {
-        let best: u64 = 0
-        let at: u64 = 0
-        let last: u64 = std.num.min(dels.len(), from + PAIR_WINDOW)
-        for j in from..last {
-            let s: u64 = likeness(film.lives[dels[j].to_u64()].text, add)
-            if s > best { best = s; at = j }
+    for add in adds {
+        let j: Option<u64> = origin(film, dels, from, dels.len(), add, false)
+        if j is .Some(k) { from = k + 1 }
+        links.push(j)
+    }
+    // A line edited at both ends is only looked for among the removed lines its neighbours left
+    // over, so it can't take a better match away from one of them.
+    if !dels.is_empty() {
+        let ends: Vec<u64> = Vec.filled<u64>(n, dels.len())
+        for k in 1..n {
+            let i: u64 = n - 1 - k
+            ends[i] = links[i + 1] ?? ends[i + 1]
         }
+        from = 0
+        for i in 0..n {
+            if links[i] is .None { links[i] = origin(film, dels, from, ends[i], adds[i], true) }
+            if links[i] is .Some(k) { from = k + 1 }
+        }
+    }
+    for i in 0..n {
         let id: u32 = film.lives.len().to_u32()
-        let text: str = std.mem.take(mut add)
-        if best >= 50 {
-            let old: u32 = dels[at]
+        let text: str = std.mem.take(mut adds[i])
+        if links[i] is .Some(k) {
+            let old: u32 = dels[k]
             film.lives.push(Life { text, root: film.lives[old.to_u64()].root, born: v, prev: old })
-            from = at + 1
         } else {
             film.lives.push(Life { text, root: film.roots, born: v, prev: NONE })
             film.roots += 1
         }
-        if !exact[nth].is_empty() { film.raws.insert(id, std.mem.take(mut exact[nth])) }
-        nth += 1
+        if !exact[i].is_empty() { film.raws.insert(id, std.mem.take(mut exact[i])) }
         rows.push(id)
     }
     adds.clear()
     exact.clear()
 }
 
-/// The line as committed when drawing it changed it, else nothing.
-priv fn exact_text(raw: [u8]) -> str {
+/// Takes in an added line: the text to draw, and the line as committed when that differs.
+priv fn take_line(raw: [u8], mut adds: Vec<str>, mut exact: Vec<str>) {
     let n: u64 = raw.len()
     if n > 0 && raw[n - 1] == '\r' { n -= 1 }
-    if n <= MAX_LINE && std.bytes.find_byte(raw, 0, n, '\t') == n { return "" }
-    std.text.from_utf8_lossy(raw[0..n])
+    let drawn: str = clean(raw[0..n], 4)
+    exact.push(if raw[0..n] == std.bytes.of_str(drawn) { "" } else { std.text.from_utf8_lossy(raw[0..n]) })
+    adds.push(drawn)
 }
 
 /// The path after `mark` on a header line. Git ends a path holding spaces with a tab, and quotes
@@ -157,18 +216,18 @@ pub fn Film.text_of(f: Film, id: u32) -> str {
     if f.raws.get_view(id) is .Some(s) { s.to_owned() } else { f.lives[id.to_u64()].text.clone() }
 }
 
-/// Reads one `git log -p` record (`hash NUL author NUL time NUL subject NUL body STX patch`).
+/// Reads one `git log -p` record (`hash NUL author NUL day NUL subject NUL body NUL patch`).
+/// A commit's message can hold any byte but NUL, so it can't end its own field.
 priv fn read_record(mut film: Film, rec: [u8]) {
-    let head_end: u64 = std.bytes.find_byte(rec, 0, rec.len(), 2)
-    if head_end == rec.len() { return }
     let f: Vec<u64> = []
     let at: u64 = 0
-    while f.len() < 4 {
-        let z: u64 = std.bytes.find_byte(rec, at, head_end, 0)
-        if z == head_end { return }
+    while f.len() < 5 {
+        let z: u64 = std.bytes.find_byte(rec, at, rec.len(), 0)
+        if z == rec.len() { return }
         f.push(z)
         at = z + 1
     }
+    let head_end: u64 = f[4]
     let subject: str = clean(rec[f[2] + 1..f[3]], 1)
     if subject.starts_with("Merge pull request") {
         // GitHub puts the title people wrote on the body's first line.
@@ -187,41 +246,48 @@ priv fn read_record(mut film: Film, rec: [u8]) {
     let n_add: u32 = 0
     let n_del: u32 = 0
     let op: u64 = 0
+    // Inside a hunk, past one, and whether the header says the file went away.
     let seen = false
+    let hunks = false
+    let gone = false
     let p: u64 = head_end + 1
     while p < rec.len() {
         let e: u64 = end_of_line(rec, p)
         let mark: u8 = if e > p { rec[p] } else { 0 }
         if !seen {
-            if mark == '@' && e > p + 3 && rec[p + 1] == '@' { seen = true }
+            if mark == '@' && e > p + 3 && rec[p + 1] == '@' { seen = true; hunks = true }
             else if after(rec[p..e], "+++ b/") is .Some(name) { path = name }
             else if after(rec[p..e], "rename to ") is .Some(name) { path = name }
-            else if mark == 'd' && rec[p..e].starts_with(std.bytes.of_str("deleted file")) { n_del = old.len().to_u32() }
+            else if after(rec[p..e], "copy to ") is .Some(name) { path = name }
+            else if mark == 'd' && rec[p..e].starts_with(std.bytes.of_str("deleted file")) { gone = true }
+            else if mark == 'B' && rec[p..e].starts_with(std.bytes.of_str("Binary files ")) { film.binary = true }
+        } else if mark == 'd' {
+            // Another `diff --git`: git splits a file that became a link into a removal and a new file.
+            seen = false
         } else if mark == ' ' {
             if dels.len() > 0 || adds.len() > 0 { settle(mut film, dels, mut adds, mut exact, v, mut rows); dels.clear() }
             if op < old.len() {
                 rows.push(old[op])
                 op += 1
             } else {
-                adds.push(clean(rec[p + 1..e], 4))
-                exact.push(exact_text(rec[p + 1..e]))
+                take_line(rec[p + 1..e], mut adds, mut exact)
             }
         } else if mark == '-' {
             if adds.len() > 0 { settle(mut film, dels, mut adds, mut exact, v, mut rows); dels.clear() }
             if op < old.len() { dels.push(old[op]); op += 1 }
             n_del += 1
         } else if mark == '+' {
-            adds.push(clean(rec[p + 1..e], 4))
-            exact.push(exact_text(rec[p + 1..e]))
+            take_line(rec[p + 1..e], mut adds, mut exact)
             n_add += 1
         }
         p = e + 1
     }
-    if seen { settle(mut film, dels, mut adds, mut exact, v, mut rows) }
-    else if n_del == 0 { rows = old }
+    if hunks { settle(mut film, dels, mut adds, mut exact, v, mut rows) }
+    else if gone { n_del = old.len().to_u32() }
+    else { rows = old }
     film.vers.push(Version {
         hash: clean(rec[0..f[0]], 1), author: clean(rec[f[0] + 1..f[1]], 1),
-        at: std.num.parse_i64(clean(rec[f[1] + 1..f[2]], 1)) ?? 0,
+        day: clean(rec[f[1] + 1..f[2]], 1),
         subject, path, rows, adds: n_add, dels: n_del,
     })
 }
@@ -234,8 +300,9 @@ pub fn parse_log(log: [u8], name: str, cut: bool) -> Film {
     while p < log.len() {
         let s: u64 = std.bytes.find_byte(log, p, log.len(), 1)
         if s == log.len() { break }
-        // Patch lines start with ' ', '+' or '-', so a record mark is the only one at a line's start.
-        if s == 0 || log[s - 1] == '\n' { starts.push(s) }
+        // A record starts with NUL and this mark at a line's start. A message can't hold a NUL, and
+        // patch lines start with ' ', '+' or '-'.
+        if s > 0 && log[s - 1] == 0 && (s == 1 || log[s - 2] == '\n') { starts.push(s) }
         p = s + 1
     }
     let n: u64 = starts.len()
@@ -249,30 +316,55 @@ pub fn parse_log(log: [u8], name: str, cut: bool) -> Film {
     film
 }
 
-/// Runs git for `path`. The path goes after `--`, so it can't be read as an option, and the
-/// flags stop git from running a repository's own diff, text conversion or signature programs.
+/// Git's log for `name`, run in `dir`. The name goes after `--`, so it can't be read as an option,
+/// and the flags stop git from running a repository's own diff, text conversion or signature
+/// programs. The settings are ones a user may have changed that would change what the patch says.
+priv fn read_log(dir: str, name: str, as_text: bool) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    let cmd = std.sys.command("git")
+    // Without the first, a name such as `[id].ts` is a pattern.
+    for a in ["--literal-pathspecs", "-c", "log.showSignature=false", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false",
+        "-c", "diff.suppressBlankEmpty=false", "-c", "diff.relative=false", "-c", "log.diffMerges=first-parent", "-c", "log.showRoot=true",
+        "log", "--follow", "--first-parent", "-m",
+        "--no-ext-diff", "--no-textconv", "--no-color", "-M", "--unified=1000000", "--src-prefix=a/", "--dst-prefix=b/",
+        "--format=%x00%x01%H%x00%an%x00%as%x00%s%x00%b%x00", "-p"] { std.sys.arg(mut cmd, a) }
+    if as_text { std.sys.arg(mut cmd, "--text") }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "./$name")
+    std.sys.in_dir(mut cmd, if dir.is_empty() { "." } else { dir })
+    std.sys.timeout(mut cmd, 120_000_000_000)
+    std.sys.run_bytes(cmd, MAX_LOG)?
+}
+
+/// Loads the history of the file at `path`, which may no longer exist.
 pub fn load(path: str) -> Film needs { std.sys.Process, std.sys.Fs } fails { LoadError } {
     // A deleted file still has a history, so only a folder is refused here.
     let folder: bool = try { let _ = std.sys.Fs.list(path)?; true } catch { std.sys.IoError { .. } => false }
     if folder { fail LoadError { why: "$path is a folder: name one file" } }
     let dir: str = std.path.parent(path) ?? "."
     let name: str = std.path.file_name(path) ?? path.clone()
-    let cmd = std.sys.command("git")
-    for a in ["-c", "log.showSignature=false", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "log", "--follow", "--first-parent", "-m",
-        "--no-ext-diff", "--no-textconv", "--no-color", "-M", "--unified=1000000", "--src-prefix=a/", "--dst-prefix=b/",
-        "--format=%x01%H%x00%an%x00%at%x00%s%x00%b%x02", "-p", "--"] { std.sys.arg(mut cmd, a) }
-    std.sys.arg(mut cmd, "./$name")
-    std.sys.in_dir(mut cmd, if dir.is_empty() { "." } else { dir })
-    std.sys.timeout(mut cmd, 120_000_000_000)
-    let got = std.sys.run_bytes(cmd, MAX_LOG) catch {
-        std.sys.IoError { .. } => fail LoadError { why: "could not run git in $dir" },
+    // The file's folder may be gone with it: git runs in the nearest one that is left.
+    let spec: str = name.clone()
+    while !dir.is_empty() && !(std.sys.Fs.exists(dir) ?? true) {
+        let up: str = std.path.file_name(dir) ?? break
+        spec = "$up/$spec"
+        dir = std.path.parent(dir) ?? ""
     }
-    if !got.truncated && !(got.status is .Code(0)) {
-        let e: [u8] = got.stderr.view_of()
-        fail LoadError { why: clean(e[0..end_of_line(e, 0)], 1) }
+    let as_text = false
+    loop {
+        let got = read_log(dir, spec, as_text) catch {
+            std.sys.IoError { .. } => fail LoadError { why: "could not run git in $dir" },
+        }
+        if !got.truncated && !(got.status is .Code(0)) {
+            let e: [u8] = got.stderr.view_of()
+            fail LoadError { why: clean(e[0..end_of_line(e, 0)], 1) }
+        }
+        let film = parse_log(got.stdout, name, got.truncated)
+        if film.vers.is_empty() { fail LoadError { why: "git has no history for $name" } }
+        if film.lives.is_empty() { fail LoadError { why: "$name has no text to show (is it a binary file?)" } }
+        // Text that was binary for a while: without that patch, every later version would be wrong.
+        if film.binary && !as_text { as_text = true; continue }
+        return film
     }
-    let film = parse_log(got.stdout, name, got.truncated)
-    if film.vers.is_empty() { fail LoadError { why: "git has no history for $name" } }
-    if film.lives.is_empty() { fail LoadError { why: "$name has no text to show (is it a binary file?)" } }
-    film
 }

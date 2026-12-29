@@ -113,10 +113,109 @@ T["c shows the whole commit"] = function()
   eq(text:find("+\tlet total = 2;", 1, true) ~= nil, true)
 end
 
-T["y copies the old line exactly, ready to paste as a line"] = function()
+T["c shows what a merge brought in"] = function()
+  sh([[
+    git checkout -qb side && printf 'zero\none\n\tlet total = 3;\nthree\n' > 'new name.ts' && git commit -qam side
+    git checkout -q main && echo x > other && git add -A && git commit -qm other
+    git merge -q --no-ff -m merged side
+  ]])
+  child.cmd("edit!")
+  child.api.nvim_win_set_cursor(0, { 3, 0 })
+  child.lua("require('flipbook').open()")
+  screen_has("4 / 4")
+  child.type_keys("c")
+  closed()
+  wait_for("split", "vim.bo.filetype == 'git'")
+  local text = table.concat(child.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+  eq(text:find("merged", 1, true) ~= nil, true)
+  eq(text:find("+\tlet total = 3;", 1, true) ~= nil, true)
+end
+
+T["c lands on this file, not on one whose path ends the same"] = function()
+  sh("mkdir apps && echo 1 > apps/package.json && echo 1 > package.json && git add -A && git commit -qm both")
+  child.cmd("edit " .. dir .. "/package.json")
+  child.lua("require('flipbook').open()")
+  screen_has("1 / 1")
+  child.type_keys("c")
+  closed()
+  wait_for("split", "vim.bo.filetype == 'git'")
+  eq(child.api.nvim_get_current_line(), "diff --git a/package.json b/package.json")
+end
+
+T["o opens a version with a NUL byte"] = function()
+  sh([[printf 'a\0b\nend\n' > 'new name.ts' && git commit -qam nul]])
+  child.cmd("edit!")
+  child.lua("require('flipbook').open()")
+  screen_has("4 / 4")
+  child.type_keys("o")
+  closed()
+  wait_for("split", "#vim.api.nvim_list_wins() == 2")
+  eq(child.lua_get("{ vim.api.nvim_get_current_line():byte(1, -1) }"), { 97, 0, 98 })
+  eq(child.api.nvim_buf_line_count(0), 2)
+end
+
+T["'wildignore' doesn't hide the program"] = function()
+  child.o.wildignore = "*/bin/*"
+  open(3)
+end
+
+T["closing the float with :q stops the program"] = function()
+  open(3)
+  child.lua("_G.job = vim.bo.channel")
+  child.type_keys("<C-\\><C-n>")
+  child.cmd("quit")
+  wait_for("the program stops", "vim.fn.jobwait({ _G.job }, 0)[1] ~= -1")
+  wait_for(
+    "its buffer goes",
+    [[#vim.tbl_filter(function(b)
+    return vim.bo[b].buftype == "terminal" end, vim.api.nvim_list_bufs()) == 0]]
+  )
+  eq(child.lua_get("#vim.api.nvim_list_wins()"), 1)
+  eq(child.cmd_capture("messages"):find("stopped with code") == nil, true)
+end
+
+--- Collects what reaches the `+` register, so the real clipboard is left alone.
+local function fake_clipboard()
   child.lua([[vim.g.clip = {}; vim.g.clipboard = { name = "test",
     copy = { ["+"] = function(l, t) vim.g.clip = { l, t } end, ["*"] = function() end },
     paste = { ["+"] = function() return vim.g.clip end, ["*"] = function() return {} end } }]])
+end
+
+T["y copies when Neovim runs inside tmux"] = function()
+  child.fn.setenv("TMUX", "/tmp/none,1,0")
+  child.fn.setenv("TERM_PROGRAM", "tmux")
+  fake_clipboard()
+  open(3)
+  child.type_keys("y")
+  screen_has("copied line 3")
+  wait_for("clipboard", "vim.fn.getreg('+') ~= ''")
+  eq(child.fn.getreg("+"), "\tlet total = 2;\n")
+end
+
+T["y copies the line it was pressed on, whatever key follows"] = function()
+  fake_clipboard()
+  open(3)
+  child.lua("vim.api.nvim_chan_send(vim.bo.channel, 'yj')")
+  wait_for("clipboard", "vim.fn.getreg('+') ~= ''")
+  eq(child.fn.getreg("+"), "\tlet total = 2;\n")
+end
+
+T["a file whose folder is gone still opens"] = function()
+  sh("mkdir gone && echo hi > gone/f.ts && git add -A && git commit -qm add")
+  child.cmd("edit " .. dir .. "/gone/f.ts")
+  sh("git rm -qr gone && git commit -qm removed && rm -rf gone")
+  child.lua("require('flipbook').open()")
+  screen_has("2 / 2")
+  child.type_keys("h")
+  screen_has("1 / 2")
+  child.type_keys("o")
+  closed()
+  wait_for("split", "#vim.api.nvim_list_wins() == 2")
+  eq(child.api.nvim_get_current_line(), "hi")
+end
+
+T["y copies the old line exactly, ready to paste as a line"] = function()
+  fake_clipboard()
   open(3)
   child.type_keys("b")
   screen_has("1 / 3")

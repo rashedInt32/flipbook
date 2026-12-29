@@ -1,7 +1,7 @@
 namespace flipbook
 
 priv fn rec(hash: str, subject: str, body: str, patch: str) -> str {
-    "\u{1}$hash\u{0}Ann\u{0}1700000000\u{0}$subject\u{0}$body\u{2}\n\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n$patch"
+    "\u{0}\u{1}$hash\u{0}Ann\u{0}2026-12-24\u{0}$subject\u{0}$body\u{0}\n\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n$patch"
 }
 
 /// Three versions, newest first as git writes them.
@@ -92,9 +92,187 @@ test "copied text keeps its tabs and full length" {
 }
 
 test "each version knows its path, through renames" {
-    let mv = "\u{1}m\u{0}A\u{0}1\u{0}move\u{0}\u{2}\n\ndiff --git a/f b/new dir/f\nsimilarity index 100%\nrename from f\nrename to new dir/f\n"
-    let odd = "\u{1}o\u{0}A\u{0}1\u{0}odd\u{0}\u{2}\n\ndiff --git x\n--- a/new dir/f\t\n+++ b/new dir/f\t\n@@ -1 +1 @@\n-a\n+b\n"
+    let mv = "\u{0}\u{1}m\u{0}A\u{0}2026-12-24\u{0}move\u{0}\u{0}\n\ndiff --git a/f b/new dir/f\nsimilarity index 100%\nrename from f\nrename to new dir/f\n"
+    let odd = "\u{0}\u{1}o\u{0}A\u{0}2026-12-24\u{0}odd\u{0}\u{0}\n\ndiff --git x\n--- a/new dir/f\t\n+++ b/new dir/f\t\n@@ -1 +1 @@\n-a\n+b\n"
     let f = parse_log(std.bytes.of_str("$odd$mv${rec("a", "first", "", "@@ -0,0 +1 @@\n+a\n")}"), "f", false)
     assert f.vers[0].path == "f"
     assert f.vers[1].path == "new dir/f" && f.vers[2].path == "new dir/f"
+}
+
+priv const SETUP: str = r#"git init -q -b main . && git config user.email t@example.com && git config user.name T
+git config commit.gpgsign false; git config core.autocrlf false
+save() { git add -A && git commit -qm "$1"; }
+"#
+
+/// A temporary folder.
+pub fn new_dir() -> std.r#test.TempDir needs { std.sys.Fs, std.sys.Env } fails { LoadError } {
+    std.r#test.TempDir.with_prefix("flipbook") catch {
+        std.sys.IoError { .. } => fail LoadError { why: "no temporary folder" },
+    }
+}
+
+/// Makes a repository in `dir` that `script` fills. `save MESSAGE` commits everything.
+pub fn fill(dir: str, script: str) needs { std.sys.Process } fails { LoadError } {
+    let cmd = std.sys.command("bash")
+    std.sys.arg(mut cmd, "-ec")
+    std.sys.arg(mut cmd, "$SETUP$script")
+    std.sys.in_dir(mut cmd, dir)
+    let got = std.sys.run_bytes(cmd, 1_000_000) catch {
+        std.sys.IoError { .. } => fail LoadError { why: "could not run bash" },
+    }
+    if !(got.status is .Code(0)) { fail LoadError { why: "script: ${clean(got.stderr.view_of(), 1)}" } }
+}
+
+/// The history of `path` in such a repository.
+pub fn film_of(script: str, path: str) -> Film
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { LoadError }
+{
+    let t = new_dir()?
+    let made = try { fill(t.path(), script)?; load("${t.path()}/$path")? }
+    t.close_quiet()
+    made?
+}
+
+test "a file that turns into a link and back keeps its text and its counts" {
+    provide { std.sys.Host } {
+        let f = film_of(r"echo x > AGENTS.md; printf 'one\ntwo\nthree\n' > CLAUDE.md; save file
+rm CLAUDE.md; ln -s AGENTS.md CLAUDE.md; save link
+rm CLAUDE.md; printf 'one\ntwo\nthree\nfour\n' > CLAUDE.md; save back
+echo five >> CLAUDE.md; save more", "CLAUDE.md")?
+        assert texts(f, 1) == "AGENTS.md|" && f.vers[1].adds == 1 && f.vers[1].dels == 3
+        assert texts(f, 2) == "one|two|three|four|"
+        assert texts(f, 3) == "one|two|three|four|five|"
+    }
+}
+
+test "text that was binary for one version reads right after it" {
+    provide { std.sys.Host } {
+        let f = film_of(r"printf 'a\nb\nc\n' > f; save text
+printf 'a\0b\n' > f; save binary
+printf 'x\ny\nz\n' > f; save text
+printf 'x\ny\nz2\n' > f; save edit", "f")?
+        assert f.vers.len() == 4 && texts(f, 0) == "a|b|c|"
+        assert texts(f, 2) == "x|y|z|" && texts(f, 3) == "x|y|z2|"
+    }
+}
+
+test "a deleted file opens without its folder, and counts each line once" {
+    provide { std.sys.Host } {
+        let f = film_of(r"mkdir -p up/gone; echo stay > stay; printf '1\n2\n3\n' > up/gone/f; save made
+git rm -qr up; git commit -qm removed; test ! -e up", "up/gone/f")?
+        assert f.vers.len() == 2 && f.vers[0].path == "up/gone/f"
+        assert f.vers[1].dels == 3 && f.vers[1].rows.is_empty()
+    }
+}
+
+test "a user's git settings change nothing" {
+    provide { std.sys.Host } {
+        let f = film_of(r"git config diff.suppressBlankEmpty true; git config log.diffMerges remerge; git config diff.relative true
+git config log.showRoot false; git config diff.noprefix true
+mkdir old src; printf 'one\n\ntwo\n\nend\n' > old/f; save root
+git mv old/f src/f; save moved
+git checkout -qb side; printf 'one\n\ntwo\nside\n\nend\n' > src/f; save side
+git checkout -q main; echo other > other; save other
+git merge -q --no-ff -m merged side
+printf 'one\n\ntwo\nside\n\nTHE END\n' > src/f; save last", "src/f")?
+        assert f.vers.len() == 4
+        assert f.vers[0].path == "old/f" && texts(f, 0) == "one||two||end|"
+        assert f.vers[1].path == "src/f" && texts(f, 1) == "one||two||end|"
+        assert f.vers[2].subject == "merged" && texts(f, 2) == "one||two|side||end|"
+        assert texts(f, 3) == "one||two|side||THE END|"
+    }
+}
+
+test "a name with brackets is a name, not a pattern" {
+    provide { std.sys.Host } {
+        let f = film_of(r"mkdir p; printf 'slug one\nslug two\n' > 'p/[slug].tsx'; save slug
+printf 'sibling s\n' > p/s.tsx; save sibling
+printf 'slug one\nslug 2\n' > 'p/[slug].tsx'; save edit", "p/[slug].tsx")?
+        assert f.vers.len() == 2 && f.vers[1].path == "p/[slug].tsx"
+        assert texts(f, 0) == "slug one|slug two|" && texts(f, 1) == "slug one|slug 2|"
+    }
+}
+
+test "a file that began as a copy has its own path from the start" {
+    provide { std.sys.Host } {
+        let f = film_of(r#"for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo "line $i of the original"; done > a; save a
+cp a b; echo changed > a; save copied
+echo more >> b; save more"#, "b")?
+        let n: u64 = f.vers.len()
+        assert n == 3 && f.vers[0].path == "a"
+        assert f.vers[1].path == "b" && f.vers[1].rows.len() == 12 && f.vers[2].path == "b"
+    }
+}
+
+test "a version's day is the author's, not the one in UTC" {
+    provide { std.sys.Host } {
+        let f = film_of(r"echo a > f; git add -A; git commit -qm early --date=2026-12-25T02:00:00+0600", "f")?
+        assert f.vers[0].day == "2026-12-25"
+    }
+}
+
+test "a message that imitates a record neither adds a version nor hides one" {
+    provide { std.sys.Host } {
+        let f = film_of(r#"echo a > f; git add -A
+printf 'title\n\n\001--output=owned x y\002\n@@ -0,0 +1 @@\n+forged\n' > .git/m; git commit -qF .git/m
+echo b >> f; save second"#, "f")?
+        assert f.vers.len() == 2 && f.vers[0].subject == "title"
+        for v in f.vers { assert v.hash.len() == 40 }
+        for l in f.lives { assert l.text != "forged" }
+    }
+}
+
+/// Two versions of one line, and whether the second is the first one edited.
+priv fn same_line(old: str, new: str) -> bool {
+    let b = rec("b", "edit", "", "@@ -1 +1 @@\n-$old\n+$new\n")
+    let f = parse_log(std.bytes.of_str("$b${rec("a", "first", "", "@@ -0,0 +1 @@\n+$old\n")}"), "f", false)
+    f.lives[f.vers[1].rows[0].to_u64()].root == f.lives[f.vers[0].rows[0].to_u64()].root
+}
+
+test "an edit at both ends of a line keeps its lineage" {
+    assert same_line("let total = compute(items, options)", "const total = compute(items, options);")
+    assert same_line("var fs = require('fs')", "const fs = require('fs');")
+    assert same_line("  return fetchUser(id, opts)", "await fetchUser(id, opts);")
+    assert !same_line("import path from 'node:path'", "export function render() {")
+    assert !same_line("const a = 1;", "return null;")
+    assert !same_line("let x = 1", "if y { z }")
+}
+
+test "a line edited at both ends takes no match away from its neighbours" {
+    // The new first line shares a run with `total`, which the second one is an exact copy of.
+    let a = rec("a", "first", "", "@@ -0,0 +1,2 @@\n+const alpha = 1\n+let total = compute(items)\n")
+    let b = rec("b", "edit", "", "@@ -1,2 +1,2 @@\n-const alpha = 1\n-let total = compute(items)\n+x = total = compute(items) + 1\n+  let total = compute(items)\n")
+    let f = parse_log(std.bytes.of_str("$b$a"), "f", false)
+    assert f.lives[f.vers[1].rows[0].to_u64()].prev == NONE
+    assert f.lives[f.vers[1].rows[1].to_u64()].prev == f.vers[0].rows[1]
+}
+
+test "the shared run is found wherever it is" {
+    let a: [u8] = std.bytes.of_str("..abcdefgh....")
+    assert shared_run(a, std.bytes.of_str("abcdefgh"), 4) == 8
+    assert shared_run(a, std.bytes.of_str("xxxxxabcdefghx"), 8) == 8
+    assert shared_run(a, std.bytes.of_str("xxxxxabcdefgx"), 8) == 0
+    assert shared_run(a, std.bytes.of_str(""), 4) == 0
+}
+
+test "an edit covers whole characters" {
+    // The two marks and the two letters differ only in their last bytes.
+    let pairs: [(str, str); 3] = [("| ❌ |", "| ✅ |"), ("কত", "কম"), ("café", "cafè")]
+    for pair in pairs {
+        let (x, y) = pair
+        let (p, q) = shared_ends(std.bytes.of_str(x), std.bytes.of_str(y))
+        assert x.is_char_boundary(p) && y.is_char_boundary(p)
+        assert x.is_char_boundary(x.len() - q) && y.is_char_boundary(y.len() - q)
+        assert p + q < x.len()
+    }
+    let (p, q) = shared_ends(std.bytes.of_str("| ❌ |"), std.bytes.of_str("| ✅ |"))
+    assert p == 2 && q == 2
+}
+
+test "copied text keeps characters that are drawn as a mark" {
+    let f = parse_log(std.bytes.of_str(rec("t", "marks", "", "@@ -0,0 +1,2 @@\n+\u{feff}using System;\r\n+// \u{1f468}\u{200d}\u{1f4bb} dev\n")), "f", false)
+    let rows: Vec<u32> = f.vers[0].rows.clone()
+    assert f.text_of(rows[0]) == "\u{feff}using System;"
+    assert f.text_of(rows[1]) == "// \u{1f468}\u{200d}\u{1f4bb} dev"
+    for c in f.lives[rows[0].to_u64()].text.chars() { assert c != 0xfeff }
 }
